@@ -25,7 +25,7 @@ jobs:
     # PRs use the sharded Windows cross-compiled test jobs below. Post-merge
     # pushes to main also run the native Windows test job for broader Windows
     # signal without putting PR latency back on the critical path.
-    timeout-minutes: ${{ matrix.os == 'macos-15' && 300 || 240 }}
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos-') && 300 || 240 }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,11 +42,11 @@ jobs:
             target: aarch64-apple-darwin
             shard: 2
             shard_count: 2
-          - os: macos-15
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             shard: 1
             shard_count: 2
-          - os: macos-15
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             shard: 2
             shard_count: 2
@@ -97,6 +97,7 @@ jobs:
       - name: bazel test //...
         shell: bash
         env:
+          BAZEL_TEST_TARGET: ${{ matrix.target }}
           BAZEL_PACKAGE_SHARD: ${{ matrix.shard }}
           BAZEL_PACKAGE_SHARD_COUNT: ${{ matrix.shard_count }}
         run: |
@@ -119,6 +120,9 @@ jobs:
             --test_verbose_timeout_warnings
             --build_metadata=COMMIT_SHA=${GITHUB_SHA}
           )
+          if [[ "$BAZEL_TEST_TARGET" == x86_64-unknown-linux-musl ]]; then
+            bazel_test_args+=(--platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl)
+          fi
           ./.github/scripts/run-bazel-ci.sh \
             "${bazel_wrapper_args[@]}" \
             -- \
