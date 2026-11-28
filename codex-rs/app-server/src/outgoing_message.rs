@@ -32,6 +32,7 @@ use tracing::Span;
 use tracing::warn;
 
 use crate::error_code::internal_error;
+use crate::error_code::invalid_request;
 use crate::server_request_error::TURN_TRANSITION_PENDING_REQUEST_ERROR_REASON;
 pub(crate) use codex_app_server_transport::ConnectionId;
 pub(crate) use codex_app_server_transport::OutgoingError;
@@ -43,6 +44,8 @@ pub(crate) use codex_app_server_transport::QueuedOutgoingMessage;
 use codex_protocol::account::PlanType;
 
 pub(crate) type ClientRequestResult = std::result::Result<Result, JSONRPCErrorError>;
+pub(crate) const HUMAN_APPROVAL_CLIENT_UNAVAILABLE: &str =
+    "No connected client supports required human approval for this command";
 
 static IN_FLIGHT_REQUESTS: Gauge = Gauge::new("app.requests.in_flight");
 static PENDING_SERVER_REQUESTS: Gauge = Gauge::new("app.server_requests.pending");
@@ -423,6 +426,7 @@ impl OutgoingMessageSender {
                 .filter(|id| eligible.contains(id))
                 .collect::<Vec<_>>();
             if human_connections.is_empty() {
+                let _ = tx_approve.send(Err(invalid_request(HUMAN_APPROVAL_CLIENT_UNAVAILABLE)));
                 return (outgoing_message_id, rx_approve);
             }
             Some(human_connections.as_slice())
@@ -1366,6 +1370,49 @@ mod tests {
             CommandExecutionApprovalDecision::AcceptForSession
         );
     }
+
+    #[tokio::test]
+    async fn human_approval_without_a_capable_client_reports_why_it_cannot_prompt() {
+        let (tx, mut rx) = mpsc::channel::<OutgoingEnvelope>(8);
+        let outgoing =
+            OutgoingMessageSender::new(tx, codex_analytics::AnalyticsEventsClient::disabled());
+        let (_request_id, waiter) = outgoing
+            .send_request_to_connections(
+                Some(&[ConnectionId(1)]),
+                ServerRequestPayload::CommandExecutionRequestApproval(
+                    CommandExecutionRequestApprovalParams {
+                        kind: codex_app_server_protocol::CommandExecutionApprovalKind::HumanCommand,
+                        thread_id: ThreadId::new().to_string(),
+                        turn_id: "turn-1".to_string(),
+                        item_id: "call-1".to_string(),
+                        started_at_ms: 0,
+                        approval_id: Some("approval-1".to_string()),
+                        environment_id: None,
+                        reason: None,
+                        network_approval_context: None,
+                        command: Some("echo harmless".to_string()),
+                        cwd: None,
+                        command_actions: None,
+                        additional_permissions: None,
+                        proposed_execpolicy_amendment: None,
+                        proposed_network_policy_amendments: None,
+                        available_decisions: None,
+                    },
+                ),
+                None,
+            )
+            .await;
+        let error = waiter
+            .await
+            .expect("the unavailable result is delivered")
+            .expect_err("a client without requiredHumanApproval cannot approve");
+        assert_eq!(error.message, HUMAN_APPROVAL_CLIENT_UNAVAILABLE);
+        assert!(
+            rx.try_recv().is_err(),
+            "no approval was sent to an ineligible client"
+        );
+    }
+
     #[tokio::test]
     async fn send_response_routes_to_target_connection() {
         let (tx, mut rx) = mpsc::channel::<OutgoingEnvelope>(4);

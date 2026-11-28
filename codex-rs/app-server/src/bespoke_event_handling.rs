@@ -1,5 +1,6 @@
 use crate::notification_media::without_notification_media;
 use crate::outgoing_message::ClientRequestResult;
+use crate::outgoing_message::HUMAN_APPROVAL_CLIENT_UNAVAILABLE;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::request_processors::thread_settings_from_config_snapshot;
 use crate::server_request_error::is_turn_transition_server_request_error;
@@ -2146,6 +2147,10 @@ async fn on_command_execution_request_approval_response(
             }
         }
         Ok(Err(err)) if is_turn_transition_server_request_error(&err) => return,
+        Ok(Err(err)) if err.message == HUMAN_APPROVAL_CLIENT_UNAVAILABLE => (
+            ReviewDecision::denied(HUMAN_APPROVAL_CLIENT_UNAVAILABLE),
+            Some(CommandExecutionStatus::Failed),
+        ),
         Ok(Err(err)) => {
             error!("request failed with client error: {err:?}");
             (
