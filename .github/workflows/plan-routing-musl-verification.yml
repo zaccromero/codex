@@ -5,32 +5,109 @@ on:
 permissions:
   contents: read
 jobs:
-  verify:
+  test:
+    name: Linux musl tests ${{ matrix.shard }}/4
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl]
+        shard: [1, 2, 3, 4]
+        shard_count: [4]
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: ./.github/actions/prepare-bazel-ci
+
+      - uses: ./.github/actions/prepare-macos-pty-tests
+
+      - name: Prepare Bazel CI
+        id: prepare_bazel
+        uses: ./.github/actions/prepare-bazel-ci
         with:
-          target: x86_64-unknown-linux-musl
-          cache-scope: bazel-test
-      - name: Resolve the affected musl tests
+          target: ${{ matrix.target }}
+          cache-scope: bazel-${{ github.job }}
+          reclaim-disk-space: "true"
+
+      - name: Check rusty_v8 MODULE.bazel checksums
+        if: matrix.shard == 1 && matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
-          ./.github/scripts/run-bazel-ci.sh -- \
-            build --nobuild \
-            --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl \
-            --extra_toolchains=//:linux_x86_64_musl_tests_on_glibc_host_toolchain -- \
-            //codex-rs/analytics:analytics-unit-tests \
-            //codex-rs/agent-identity:agent-identity-unit-tests \
-            //codex-rs/app-server-daemon:app-server-daemon-unit-tests
-      - name: Run the absolute-path crate tests on the musl target
+          python3 .github/scripts/rusty_v8_bazel.py check-module-bazel
+          just test-github-scripts
+
+      - name: Check MODULE.bazel.lock is up to date
+        if: matrix.shard == 1 && matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
+        run: ./scripts/check-module-bazel-lock.sh
+
+      - name: Resolve app-server/exec-server compatibility releases
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          ./.github/scripts/run-bazel-ci.sh -- \
-            test --test_output=errors \
-            --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl \
-            --extra_toolchains=//:linux_x86_64_musl_tests_on_glibc_host_toolchain -- \
-            //codex-rs/utils/absolute-path:absolute-path-unit-tests
+          releases="$(python3 .github/scripts/resolve_exec_server_releases.py)"
+          echo "CODEX_COMPAT_RELEASES=$releases" >> "$GITHUB_ENV"
+
+      - name: bazel test //...
+        shell: bash
+        env:
+          BAZEL_TEST_TARGET: ${{ matrix.target }}
+          BAZEL_PACKAGE_SHARD: ${{ matrix.shard }}
+          BAZEL_PACKAGE_SHARD_COUNT: ${{ matrix.shard_count }}
+        run: |
+          set -euo pipefail
+          bazel_targets=(
+            //...
+            # Keep standalone V8 library targets out of the ordinary Bazel CI
+            # path. V8 consumers under `//codex-rs/...` still participate
+            # transitively through `//...`.
+            -//third_party/v8:all
+          )
+
+          bazel_wrapper_args=(
+            --print-failed-action-summary
+            --print-failed-test-logs
+          )
+          bazel_test_args=(
+            test
+            --test_tag_filters=-argument-comment-lint
+            --test_verbose_timeout_warnings
+            --build_metadata=COMMIT_SHA=${GITHUB_SHA}
+          )
+          if [[ "$BAZEL_TEST_TARGET" == x86_64-unknown-linux-musl ]]; then
+            bazel_test_args+=(
+              --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl
+              --extra_toolchains=//:linux_x86_64_musl_tests_on_glibc_host_toolchain
+            )
+          fi
+          ./.github/scripts/run-bazel-ci.sh \
+            "${bazel_wrapper_args[@]}" \
+            -- \
+            "${bazel_test_args[@]}" \
+            -- \
+            "${bazel_targets[@]}"
+
+      - name: Upload Bazel execution logs
+        if: always() && !cancelled()
+        continue-on-error: true
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: bazel-execution-logs-test-${{ matrix.target }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}
+          path: ${{ runner.temp }}/bazel-execution-logs
+          if-no-files-found: ignore
+
+      # Save the job-scoped Bazel repository cache after cache misses. Keep the
+      # upload non-fatal so cache service issues never fail the job itself.
+      - name: Save bazel repository cache
+        if: always() && !cancelled() && matrix.shard <= 1 && steps.prepare_bazel.outputs.repository-cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: ${{ steps.prepare_bazel.outputs.repository-cache-path }}
+          key: ${{ steps.prepare_bazel.outputs.repository-cache-key }}
+
+      - name: Check for a clean worktree
+        if: always() && !cancelled()
+        uses: ./.github/actions/check-clean-worktree
