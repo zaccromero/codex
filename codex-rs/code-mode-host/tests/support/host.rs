@@ -1,4 +1,5 @@
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -6,6 +7,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
 use tokio::process::Child;
 use tokio::process::Command;
+use tokio::time::timeout;
 
 pub(crate) struct HostHarness {
     pub(crate) _child: Child,
@@ -27,12 +29,19 @@ impl HostHarness {
             .stdout
             .take()
             .context("code-mode host stdout was not captured")?;
-        let endpoint = BufReader::new(stdout)
-            .lines()
-            .next_line()
-            .await
-            .context("failed to read code-mode host endpoint")?
-            .context("code-mode host exited before publishing its endpoint")?;
+        let mut lines = BufReader::new(stdout).lines();
+        let ready = lines.next_line();
+        // Bazel enforces the target deadline. Plain cargo test needs its own
+        // startup deadline if the child stays alive without publishing a line.
+        let endpoint = if std::env::var_os("BAZEL_TEST").is_some() {
+            ready.await
+        } else {
+            timeout(Duration::from_secs(/*secs*/ 10), ready)
+                .await
+                .context("timed out waiting for code-mode host endpoint")?
+        }
+        .context("failed to read code-mode host endpoint")?
+        .context("code-mode host exited before publishing its endpoint")?;
         let expected_scheme = if listen_url.starts_with("grpc://") {
             "http"
         } else {
