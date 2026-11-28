@@ -16,6 +16,7 @@ use crate::env::inherit_path_env;
 use crate::env::normalize_null_device_env;
 use crate::identity::SandboxCreds;
 use crate::identity::require_logon_sandbox_creds;
+use crate::logging::log_note;
 use crate::logging::log_start;
 use crate::path_normalization::canonicalize_path;
 use crate::resolved_permissions::ResolvedWindowsSandboxPermissions;
@@ -276,6 +277,13 @@ pub(crate) fn apply_legacy_session_acl_rules(
 ) -> Result<()> {
     let AllowDenyPaths { allow, mut deny } =
         compute_allow_paths_for_permissions(permissions, current_dir, env_map);
+    // These updates are best-effort. Record the failed stage in the existing
+    // sandbox log without including paths, identities, or security descriptors.
+    let note_acl_error = |result: Result<bool>, stage: &'static str| {
+        if result.is_err() {
+            log_note(stage, Some(&crate::sandbox_dir(codex_home)));
+        }
+    };
     unsafe {
         for path in additional_deny_write_paths {
             // Explicit carveouts must exist before the command starts so the
@@ -288,19 +296,28 @@ pub(crate) fn apply_legacy_session_acl_rules(
         }
         if let Some(readonly_sid) = acl_sids.readonly_sid {
             for p in &allow {
-                let _ = add_allow_ace(p, readonly_sid.as_ptr());
+                note_acl_error(
+                    add_allow_ace(p, readonly_sid.as_ptr()),
+                    "legacy ACL grant failed",
+                );
             }
         } else {
             for p in &allow {
                 let Some(root_sid) = matching_root_capability(p, acl_sids.write_root_sids) else {
                     continue;
                 };
-                let _ = ensure_allow_write_aces(p, &[root_sid.sid.as_ptr()]);
+                note_acl_error(
+                    ensure_allow_write_aces(p, &[root_sid.sid.as_ptr()]),
+                    "legacy workspace ACL grant failed",
+                );
             }
         }
         for p in &deny {
             for root_sid in deny_root_capabilities_for_path(p, acl_sids.write_root_sids) {
-                let _ = add_deny_write_ace(p, root_sid.sid.as_ptr());
+                note_acl_error(
+                    add_deny_write_ace(p, root_sid.sid.as_ptr()),
+                    "legacy deny-write ACL update failed",
+                );
             }
         }
         if !additional_deny_read_paths.is_empty() {
@@ -337,8 +354,14 @@ pub(crate) fn apply_legacy_session_acl_rules(
         {
             let canonical_cwd = canonicalize_path(current_dir);
             if is_command_cwd_root(&workspace_sid.root, &canonical_cwd) {
-                let _ = protect_workspace_codex_dir(current_dir, workspace_sid.sid.as_ptr());
-                let _ = protect_workspace_agents_dir(current_dir, workspace_sid.sid.as_ptr());
+                note_acl_error(
+                    protect_workspace_codex_dir(current_dir, workspace_sid.sid.as_ptr()),
+                    "legacy workspace metadata ACL update failed",
+                );
+                note_acl_error(
+                    protect_workspace_agents_dir(current_dir, workspace_sid.sid.as_ptr()),
+                    "legacy workspace metadata ACL update failed",
+                );
             }
         }
     }
