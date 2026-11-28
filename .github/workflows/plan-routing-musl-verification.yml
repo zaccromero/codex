@@ -1,0 +1,36 @@
+name: Plan routing musl verification
+on:
+  push:
+    branches: [ci/plan-routing-musl-verification]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare-bazel-ci
+        with:
+          target: x86_64-unknown-linux-musl
+          cache-scope: bazel-test
+      - name: Resolve the affected musl tests
+        shell: bash
+        run: |
+          ./.github/scripts/run-bazel-ci.sh -- \
+            build --nobuild \
+            --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl \
+            --extra_toolchains=//:linux_x86_64_musl_tests_on_glibc_host_toolchain -- \
+            //codex-rs/analytics:analytics-unit-tests \
+            //codex-rs/agent-identity:agent-identity-unit-tests \
+            //codex-rs/app-server-daemon:app-server-daemon-unit-tests
+      - name: Run the absolute-path crate tests on the musl target
+        shell: bash
+        run: |
+          ./.github/scripts/run-bazel-ci.sh -- \
+            test --test_output=errors \
+            --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl \
+            --extra_toolchains=//:linux_x86_64_musl_tests_on_glibc_host_toolchain -- \
+            //codex-rs/utils/absolute-path:absolute-path-unit-tests
