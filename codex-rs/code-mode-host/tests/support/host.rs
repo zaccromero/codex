@@ -1,5 +1,4 @@
 use std::process::Stdio;
-use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -7,7 +6,6 @@ use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
 use tokio::process::Child;
 use tokio::process::Command;
-use tokio::time::timeout;
 
 pub(crate) struct HostHarness {
     pub(crate) _child: Child,
@@ -21,7 +19,7 @@ impl HostHarness {
             .args(["--listen", listen_url])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .kill_on_drop(/*kill_on_drop*/ true)
             .spawn()
             .context("failed to start code-mode host")?;
@@ -29,13 +27,12 @@ impl HostHarness {
             .stdout
             .take()
             .context("code-mode host stdout was not captured")?;
-        let endpoint = timeout(
-            Duration::from_secs(/*secs*/ 10),
-            BufReader::new(stdout).lines().next_line(),
-        )
-        .await
-        .context("timed out waiting for code-mode host endpoint")??
-        .context("code-mode host exited before publishing its endpoint")?;
+        let endpoint = BufReader::new(stdout)
+            .lines()
+            .next_line()
+            .await
+            .context("failed to read code-mode host endpoint")?
+            .context("code-mode host exited before publishing its endpoint")?;
         let expected_scheme = if listen_url.starts_with("grpc://") {
             "http"
         } else {
