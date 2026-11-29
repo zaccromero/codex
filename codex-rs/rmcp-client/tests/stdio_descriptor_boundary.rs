@@ -90,14 +90,18 @@ for line in sys.stdin:
 
     symlink(&python, temporary.path().join("python-fixture"))?;
     let wrapper = temporary.path().join("executable-text");
-    // No shebang: exercise Command's shell fallback after native macOS spawn
-    // returns ENOEXEC, including the fallback descriptor cleanup.
-    codex_utils_cargo_bin::write_executable(&wrapper, "exec \"$@\"\n")?;
+    // macOS and glibc allow exec of shell text via the native shell fallback.
+    // On musl exercise the same descriptor boundary through an explicit shell.
+    #[cfg(target_env = "musl")]
+    let wrapper_body = "#!/bin/sh\nexec \"$@\"\n";
+    #[cfg(not(target_env = "musl"))]
+    let wrapper_body = "exec \"$@\"\n";
+    codex_utils_cargo_bin::write_executable(&wrapper, wrapper_body)?;
     for (launch, program, mut args) in [
         ("absolute", python.clone().into_os_string(), Vec::new()),
         ("relative", OsString::from("./python-fixture"), Vec::new()),
         (
-            "shell fallback",
+            "shell wrapper",
             OsString::from("./executable-text"),
             vec![python.clone().into_os_string()],
         ),
@@ -185,5 +189,24 @@ async fn local_stdio_preserves_exec_failure_reporting() -> Result<()> {
         result.is_err(),
         "exec failure was reported as a successful launch"
     );
+    #[cfg(target_env = "musl")]
+    {
+        // A script without a shebang has no implicit shell fallback on musl.
+        let plain = temporary.path().join("no-shebang");
+        codex_utils_cargo_bin::write_executable(&plain, "exit 0\n")?;
+        let native_error = Command::new(&plain).output().expect_err("expected ENOEXEC");
+        assert_eq!(native_error.raw_os_error(), Some(libc::ENOEXEC));
+        let result = RmcpClient::new_stdio_client(
+            plain.into_os_string(),
+            Vec::new(),
+            /*env*/ None,
+            &[],
+            /*cwd*/ None,
+            Arc::new(LocalStdioServerLauncher::new(std::env::current_dir()?)),
+        )
+        .await;
+        let error = result.err().expect("plain text should fail to execute");
+        assert_eq!(error.to_string(), native_error.to_string());
+    }
     Ok(())
 }
