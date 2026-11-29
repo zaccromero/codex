@@ -95,6 +95,12 @@ fn sandbox_cwd() -> PathBuf {
         .join("codex-rs")
 }
 
+// Each legacy or elevated launch may provision access on its workspace.
+// Keep that state out of the shared checkout and adjacent tests' directories.
+fn sandbox_workspace() -> TempDir {
+    TempDir::new_in(sandbox_cwd()).expect("create isolated sandbox workspace")
+}
+
 fn sandbox_home(name: &str) -> TempDir {
     let id = TEST_HOME_COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("codex-windows-sandbox-{name}-{id}"));
@@ -253,7 +259,8 @@ async fn collect_stdout_and_exit(
 #[test]
 fn restricted_token_rejects_managed_network_before_spawn() {
     current_thread_runtime().block_on(async {
-        let cwd = sandbox_cwd();
+        let workspace = sandbox_workspace();
+        let cwd = workspace.path();
         let codex_home = sandbox_home("restricted-token-managed-network");
         let permission_profile = PermissionProfile::workspace_write();
         let error = spawn_windows_sandbox_session_for_level(WindowsSandboxSessionRequest {
@@ -261,7 +268,7 @@ fn restricted_token_rejects_managed_network_before_spawn() {
             workspace_roots: &[],
             codex_home: codex_home.path(),
             command: Vec::new(),
-            cwd: cwd.as_path(),
+            cwd,
             env_map: HashMap::new(),
             windows_sandbox_level: WindowsSandboxLevel::RestrictedToken,
             proxy_enforced: true,
@@ -291,20 +298,21 @@ fn legacy_non_tty_cmd_emits_output() {
     let _guard = legacy_process_test_guard();
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        let cwd = sandbox_cwd();
+        let workspace = sandbox_workspace();
+        let cwd = workspace.path();
         let codex_home = sandbox_home("legacy-non-tty-cmd");
         println!("cmd codex_home={}", codex_home.path().display());
         let permission_profile = PermissionProfile::workspace_write();
         let spawned = spawn_windows_sandbox_session_legacy(
             &permission_profile,
-            workspace_roots_for(cwd.as_path()).as_slice(),
+            workspace_roots_for(cwd).as_slice(),
             codex_home.path(),
             vec![
                 "C:\\Windows\\System32\\cmd.exe".to_string(),
                 "/c".to_string(),
                 "echo LEGACY-NONTTY-CMD".to_string(),
             ],
-            cwd.as_path(),
+            cwd,
             HashMap::new(),
             Some(5_000),
             &[],
@@ -331,7 +339,8 @@ fn elevated_non_tty_cmd_forwards_env_output_and_exit() {
     let _guard = legacy_process_test_guard();
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        let cwd = sandbox_cwd();
+        let workspace = sandbox_workspace();
+        let cwd = workspace.path();
         let codex_home = sandbox_home("elevated-non-tty-cmd");
         let permission_profile = PermissionProfile::workspace_write();
         let env_map = HashMap::from([(
@@ -340,7 +349,7 @@ fn elevated_non_tty_cmd_forwards_env_output_and_exit() {
         )]);
         let spawned = spawn_windows_sandbox_session_elevated_for_permission_profile(
             &permission_profile,
-            workspace_roots_for(cwd.as_path()).as_slice(),
+            workspace_roots_for(cwd).as_slice(),
             codex_home.path(),
             vec![
                 "C:\\Windows\\System32\\cmd.exe".to_string(),
@@ -348,7 +357,7 @@ fn elevated_non_tty_cmd_forwards_env_output_and_exit() {
                 "/c".to_string(),
                 "echo %CODEX_ELEVATED_TEST% & exit /b 23".to_string(),
             ],
-            cwd.as_path(),
+            cwd,
             env_map,
             /*proxy_enforced*/ false,
             /*network_proxy_restricting_sid*/ None,
@@ -435,7 +444,8 @@ fn legacy_non_tty_cmd_rejects_deny_read_overrides() {
     let _guard = legacy_process_test_guard();
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        let cwd = sandbox_cwd();
+        let workspace = sandbox_workspace();
+        let cwd = workspace.path();
         let codex_home = sandbox_home("legacy-non-tty-deny-read");
         let secret_path =
             AbsolutePathBuf::from_absolute_path(cwd.join("legacy-non-tty-deny-read-secret.env"))
@@ -443,14 +453,14 @@ fn legacy_non_tty_cmd_rejects_deny_read_overrides() {
         let permission_profile = PermissionProfile::workspace_write();
         let err = spawn_windows_sandbox_session_legacy(
             &permission_profile,
-            workspace_roots_for(cwd.as_path()).as_slice(),
+            workspace_roots_for(cwd).as_slice(),
             codex_home.path(),
             vec![
                 "C:\\Windows\\System32\\cmd.exe".to_string(),
                 "/c".to_string(),
                 "echo deny-read".to_string(),
             ],
-            cwd.as_path(),
+            cwd,
             HashMap::new(),
             Some(5_000),
             std::slice::from_ref(&secret_path),
@@ -476,13 +486,14 @@ fn legacy_non_tty_powershell_interrupt_terminates_process() {
     let _guard = legacy_process_test_guard();
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        let cwd = sandbox_cwd();
+        let workspace = sandbox_workspace();
+        let cwd = workspace.path();
         let codex_home = sandbox_home("legacy-non-tty-pwsh");
         println!("pwsh codex_home={}", codex_home.path().display());
         let permission_profile = PermissionProfile::workspace_write();
         let spawned = spawn_windows_sandbox_session_legacy(
             &permission_profile,
-            workspace_roots_for(cwd.as_path()).as_slice(),
+            workspace_roots_for(cwd).as_slice(),
             codex_home.path(),
             vec![
                 pwsh.display().to_string(),
@@ -490,7 +501,7 @@ fn legacy_non_tty_powershell_interrupt_terminates_process() {
                 "-Command".to_string(),
                 format!("{ASSERT_NO_CONSOLE} Write-Output LEGACY-NONTTY-DIRECT; [System.Threading.ManualResetEvent]::new($false).WaitOne()"),
             ],
-            cwd.as_path(),
+            cwd,
             HashMap::new(),
             /*timeout_ms*/ None,
             &[],
@@ -1096,13 +1107,14 @@ fn legacy_tty_powershell_emits_output_and_accepts_input() {
     let _guard = legacy_process_test_guard();
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        let cwd = sandbox_cwd();
+        let workspace = sandbox_workspace();
+        let cwd = workspace.path();
         let codex_home = sandbox_home("legacy-tty-pwsh");
         println!("tty pwsh codex_home={}", codex_home.path().display());
         let permission_profile = PermissionProfile::workspace_write();
         let spawned = spawn_windows_sandbox_session_legacy(
             &permission_profile,
-            workspace_roots_for(cwd.as_path()).as_slice(),
+            workspace_roots_for(cwd).as_slice(),
             codex_home.path(),
             vec![
                 pwsh.display().to_string(),
@@ -1112,7 +1124,7 @@ fn legacy_tty_powershell_emits_output_and_accepts_input() {
                 "-Command".to_string(),
                 "$PID; Write-Output ready".to_string(),
             ],
-            cwd.as_path(),
+            cwd,
             HashMap::new(),
             Some(10_000),
             &[],
@@ -1148,20 +1160,21 @@ fn legacy_tty_powershell_emits_output_and_accepts_input() {
 fn legacy_tty_cmd_emits_output_and_accepts_input() {
     let runtime = current_thread_runtime();
     runtime.block_on(async move {
-        let cwd = sandbox_cwd();
+        let workspace = sandbox_workspace();
+        let cwd = workspace.path();
         let codex_home = sandbox_home("legacy-tty-cmd");
         println!("tty cmd codex_home={}", codex_home.path().display());
         let permission_profile = PermissionProfile::workspace_write();
         let spawned = spawn_windows_sandbox_session_legacy(
             &permission_profile,
-            workspace_roots_for(cwd.as_path()).as_slice(),
+            workspace_roots_for(cwd).as_slice(),
             codex_home.path(),
             vec![
                 "C:\\Windows\\System32\\cmd.exe".to_string(),
                 "/K".to_string(),
                 "echo ready".to_string(),
             ],
-            cwd.as_path(),
+            cwd,
             HashMap::new(),
             Some(10_000),
             &[],
