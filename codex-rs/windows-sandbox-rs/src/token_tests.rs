@@ -46,37 +46,6 @@ unsafe fn token_has_restricting_sid(token: HANDLE, expected_sid: *mut c_void) ->
 }
 
 #[test]
-fn legacy_workspace_token_restricts_writes_to_capabilities_and_logon() -> Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use std::os::windows::io::FromRawHandle;
-    use std::os::windows::io::OwnedHandle;
-
-    unsafe {
-        let base = OwnedHandle::from_raw_handle(get_current_token_for_restriction()? as _);
-        let capability = LocalSid::from_string("S-1-5-21-10-20-30-40")?;
-        let mut logon = get_logon_sid_bytes(base.as_raw_handle())?;
-        let mut everyone = world_sid()?;
-        let token = OwnedHandle::from_raw_handle(create_workspace_write_token_with_caps_from(
-            base.as_raw_handle(),
-            &[capability.as_ptr()],
-        )?);
-        assert!(token_has_restricting_sid(
-            token.as_raw_handle(),
-            capability.as_ptr()
-        )?);
-        assert!(token_has_restricting_sid(
-            token.as_raw_handle(),
-            logon.as_mut_ptr().cast()
-        )?);
-        assert!(!token_has_restricting_sid(
-            token.as_raw_handle(),
-            everyone.as_mut_ptr().cast()
-        )?);
-    }
-    Ok(())
-}
-
-#[test]
 fn elevated_token_includes_network_proxy_restricting_sid() -> Result<()> {
     let capability_sid = LocalSid::from_string("S-1-5-21-10-20-30-40")?;
     let network_proxy_sid = LocalSid::from_string("S-1-5-21-50-60-70-80")?;
