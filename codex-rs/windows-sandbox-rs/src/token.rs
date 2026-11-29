@@ -386,7 +386,12 @@ pub unsafe fn create_readonly_token_with_cap_from(
     base_token: HANDLE,
     psid_capability: *mut c_void,
 ) -> Result<(HANDLE, *mut c_void)> {
-    let new_token = create_token_with_caps_from(base_token, &[psid_capability], &[])?;
+    let new_token = create_token_with_caps_from(
+        base_token,
+        &[psid_capability],
+        &[],
+        WorldRestriction::Include,
+    )?;
     Ok((new_token, psid_capability))
 }
 
@@ -398,7 +403,7 @@ pub unsafe fn create_workspace_write_token_with_caps_from(
     base_token: HANDLE,
     psid_capabilities: &[*mut c_void],
 ) -> Result<HANDLE> {
-    create_token_with_caps_from(base_token, psid_capabilities, &[])
+    create_token_with_caps_from(base_token, psid_capabilities, &[], WorldRestriction::Omit)
 }
 
 /// Create a restricted token that includes all provided capability SIDs, the token user SID, and
@@ -429,7 +434,12 @@ pub unsafe fn create_readonly_token_with_caps_from(
     base_token: HANDLE,
     psid_capabilities: &[*mut c_void],
 ) -> Result<HANDLE> {
-    create_token_with_caps_from(base_token, psid_capabilities, &[])
+    create_token_with_caps_from(
+        base_token,
+        psid_capabilities,
+        &[],
+        WorldRestriction::Include,
+    )
 }
 
 /// Create a restricted token that includes all provided capability SIDs, the token user SID, and
@@ -462,39 +472,47 @@ unsafe fn create_token_with_caps_user_and_additional_restrictions_from(
     let mut extra_restricting_sids = Vec::with_capacity(additional_restricting_sids.len() + 1);
     extra_restricting_sids.push(psid_user);
     extra_restricting_sids.extend_from_slice(additional_restricting_sids);
-    create_token_with_caps_from(base_token, psid_capabilities, &extra_restricting_sids)
+    create_token_with_caps_from(
+        base_token,
+        psid_capabilities,
+        &extra_restricting_sids,
+        WorldRestriction::Include,
+    )
+}
+
+// Only legacy workspace-write tokens restrict writes to capabilities and the logon SID.
+// Other modes retain the World SID for compatibility with existing IPC permissions.
+enum WorldRestriction {
+    Include,
+    Omit,
 }
 
 unsafe fn create_token_with_caps_from(
     base_token: HANDLE,
     psid_capabilities: &[*mut c_void],
     extra_restricting_sids: &[*mut c_void],
+    world_restriction: WorldRestriction,
 ) -> Result<HANDLE> {
     if psid_capabilities.is_empty() {
         return Err(anyhow!("no capability SIDs provided"));
     }
     let mut logon_sid_bytes = get_logon_sid_bytes(base_token)?;
     let psid_logon = logon_sid_bytes.as_mut_ptr() as *mut c_void;
-    let mut everyone = world_sid()?;
-    let psid_everyone = everyone.as_mut_ptr() as *mut c_void;
-
-    // Exact order: Capabilities..., ExtraRestricting..., Logon, Everyone
-    let mut entries: Vec<SID_AND_ATTRIBUTES> =
-        vec![std::mem::zeroed(); psid_capabilities.len() + extra_restricting_sids.len() + 2];
-    for (i, psid) in psid_capabilities.iter().enumerate() {
-        entries[i].Sid = *psid;
-        entries[i].Attributes = 0;
-    }
-    let extras_idx = psid_capabilities.len();
-    for (i, psid) in extra_restricting_sids.iter().enumerate() {
-        entries[extras_idx + i].Sid = *psid;
-        entries[extras_idx + i].Attributes = 0;
-    }
-    let logon_idx = extras_idx + extra_restricting_sids.len();
-    entries[logon_idx].Sid = psid_logon;
-    entries[logon_idx].Attributes = 0;
-    entries[logon_idx + 1].Sid = psid_everyone;
-    entries[logon_idx + 1].Attributes = 0;
+    let mut everyone = match world_restriction {
+        WorldRestriction::Include => Some(world_sid()?),
+        WorldRestriction::Omit => None,
+    };
+    let mut entries: Vec<SID_AND_ATTRIBUTES> = psid_capabilities
+        .iter()
+        .chain(extra_restricting_sids)
+        .copied()
+        .chain(std::iter::once(psid_logon))
+        .chain(everyone.iter_mut().map(|sid| sid.as_mut_ptr().cast()))
+        .map(|sid| SID_AND_ATTRIBUTES {
+            Sid: sid,
+            Attributes: 0,
+        })
+        .collect();
 
     let mut new_token: HANDLE = std::ptr::null_mut();
     let flags = DISABLE_MAX_PRIVILEGE | LUA_TOKEN | WRITE_RESTRICTED;
