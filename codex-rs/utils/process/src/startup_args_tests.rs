@@ -1,3 +1,4 @@
+use super::decode_procfs_args;
 use super::linux_args_or_procfs;
 use pretty_assertions::assert_eq;
 use std::ffi::OsString;
@@ -11,7 +12,8 @@ fn early_read_matches_arguments_after_runtime_startup() {
 }
 
 #[test]
-fn supplied_arguments_preserve_non_utf8_and_trailing_empty_items() {
+fn procfs_preserves_non_utf8_and_trailing_empty_arguments() {
     let args = [OsString::from_vec(vec![0xff]), OsString::new()];
-    assert_eq!(linux_args_or_procfs(args.clone()), args.to_vec());
+    assert_eq!(decode_procfs_args(&[0xff, 0, 0]), args.to_vec());
+    assert!(decode_procfs_args(&[0xff]).is_empty());
 }

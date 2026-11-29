@@ -80,25 +80,17 @@ pub(crate) fn current_test_binary_helper_paths() -> anyhow::Result<(PathBuf, Opt
     Ok((current_exe, codex_linux_sandbox_exe))
 }
 
-fn fixture_args() -> impl Iterator<Item = String> {
-    codex_utils_process::startup_args_os().map(|arg| {
-        arg.into_string()
-            .expect("exec-server fixture requires UTF-8 arguments")
-    })
-}
-
 fn maybe_run_delayed_output_after_exit_from_test_binary() {
-    let mut args = fixture_args();
-    let _program = args.next();
+    let mut args = codex_utils_process::startup_args_os().skip(1);
     let Some(command) = args.next() else {
         return;
     };
-    match command.as_str() {
-        DELAYED_OUTPUT_AFTER_EXIT_PARENT_ARG => {
+    match command.to_str() {
+        Some(DELAYED_OUTPUT_AFTER_EXIT_PARENT_ARG) => {
             let release_path = next_release_path_arg(args);
             run_delayed_output_after_exit_parent(&release_path);
         }
-        DELAYED_OUTPUT_AFTER_EXIT_CHILD_ARG => {
+        Some(DELAYED_OUTPUT_AFTER_EXIT_CHILD_ARG) => {
             let release_path = next_release_path_arg(args);
             run_delayed_output_after_exit_child(&release_path);
         }
@@ -106,7 +98,7 @@ fn maybe_run_delayed_output_after_exit_from_test_binary() {
     }
 }
 
-fn next_release_path_arg(mut args: impl Iterator<Item = String>) -> PathBuf {
+fn next_release_path_arg(mut args: impl Iterator<Item = std::ffi::OsString>) -> PathBuf {
     let Some(release_path) = args.next() else {
         eprintln!("expected release path");
         std::process::exit(1);
@@ -164,8 +156,7 @@ fn run_delayed_output_after_exit_child(release_path: &Path) {
 }
 
 fn maybe_run_exec_server_from_test_binary(guard: Option<&TestBinaryDispatchGuard>) {
-    let mut args = fixture_args();
-    let _program = args.next();
+    let mut args = codex_utils_process::startup_args_os().skip(1);
     let Some(command) = args.next() else {
         return;
     };
@@ -186,6 +177,7 @@ fn maybe_run_exec_server_from_test_binary(guard: Option<&TestBinaryDispatchGuard
     // Initialize in the executor child, just as the real CLI does at startup.
     codex_build_info::BuildInfo::initialize(TEST_BUILD_COMMIT);
 
+    let mut args = args.map(|arg| arg.into_string().expect("exec-server flags must be UTF-8"));
     let Some(flag) = args.next() else {
         eprintln!("expected --listen");
         std::process::exit(1);

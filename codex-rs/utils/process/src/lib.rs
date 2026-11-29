@@ -19,8 +19,6 @@ pub fn startup_args_os() -> impl Iterator<Item = OsString> {
 /// may call this on any Linux libc before the standard runtime starts.
 #[cfg(target_os = "linux")]
 pub fn linux_args_or_procfs(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
-    use std::os::unix::ffi::OsStringExt;
-
     let args: Vec<_> = args.into_iter().collect();
     if !args.is_empty() {
         return args;
@@ -28,8 +26,15 @@ pub fn linux_args_or_procfs(args: impl IntoIterator<Item = OsString>) -> Vec<OsS
     let Ok(bytes) = std::fs::read("/proc/self/cmdline") else {
         return args;
     };
+    decode_procfs_args(&bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn decode_procfs_args(bytes: &[u8]) -> Vec<OsString> {
+    use std::os::unix::ffi::OsStringExt;
+
     let Some(bytes) = bytes.strip_suffix(&[0]) else {
-        return args;
+        return Vec::new();
     };
     bytes
         .split(|byte| *byte == 0)
