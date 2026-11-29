@@ -9,10 +9,12 @@ use std::process::Command;
 /// Read the original invocation, including when a Linux musl test constructor
 /// runs before Rust has initialized its argument iterator.
 pub fn startup_args_os() -> impl Iterator<Item = OsString> {
-    let args = std::env::args_os();
     #[cfg(all(target_os = "linux", target_env = "musl"))]
-    let args = linux_args_or_procfs(args).into_iter();
-    args
+    {
+        linux_args_or_procfs(std::env::args_os()).into_iter()
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+    std::env::args_os()
 }
 
 /// Use the supplied Linux argument list when available. Early process setup
@@ -42,10 +44,6 @@ fn decode_procfs_args(bytes: &[u8]) -> Vec<OsString> {
         .collect()
 }
 
-#[cfg(all(test, target_os = "linux"))]
-#[path = "startup_args_tests.rs"]
-mod startup_args_tests;
-
 /// Construct a background command, suppressing console allocation on Windows.
 /// Convert with `tokio::process::Command::from` for asynchronous execution.
 /// Subsequent Windows `creation_flags` calls must retain `CREATE_NO_WINDOW`.
@@ -65,3 +63,7 @@ pub fn background_command(program: impl AsRef<OsStr>) -> Command {
 #[cfg(all(test, windows))]
 #[path = "background_command_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "startup_args_tests.rs"]
+mod startup_args_tests;

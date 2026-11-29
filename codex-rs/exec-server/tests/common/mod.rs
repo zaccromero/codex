@@ -177,7 +177,12 @@ fn maybe_run_exec_server_from_test_binary(guard: Option<&TestBinaryDispatchGuard
     // Initialize in the executor child, just as the real CLI does at startup.
     codex_build_info::BuildInfo::initialize(TEST_BUILD_COMMIT);
 
-    let mut args = args.map(|arg| arg.into_string().expect("exec-server flags must be UTF-8"));
+    let mut args = args.map(|arg| {
+        arg.into_string().unwrap_or_else(|_| {
+            eprintln!("exec-server flags must be UTF-8");
+            std::process::exit(1);
+        })
+    });
     let Some(flag) = args.next() else {
         eprintln!("expected --listen");
         std::process::exit(1);
