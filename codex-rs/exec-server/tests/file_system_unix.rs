@@ -311,7 +311,24 @@ async fn file_system_no_follow_metadata_preserves_linux_birthtime(
         Ok(created) => Some(i64::try_from(
             created.duration_since(UNIX_EPOCH)?.as_millis(),
         )?),
-        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => None,
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            // The musl standard library may omit birthtime even when the kernel
+            // supplies it. Query the open fixture independently of path traversal.
+            use rustix::fs::AtFlags;
+            use rustix::fs::StatxFlags;
+            use rustix::fs::statx;
+            use rustix::io::Errno;
+
+            let fd = std::fs::File::open(&file)?;
+            match statx(&fd, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME) {
+                Ok(stat) if stat.stx_mask & StatxFlags::BTIME.bits() != 0 => {
+                    let time = stat.stx_btime;
+                    Some(time.tv_sec * 1_000 + i64::from(time.tv_nsec / 1_000_000))
+                }
+                Ok(_) | Err(Errno::NOSYS | Errno::PERM) => None,
+                Err(error) => return Err(error.into()),
+            }
+        }
         Err(error) => return Err(error.into()),
     };
 
