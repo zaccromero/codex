@@ -7,3 +7,7 @@ CARGO_CFG_CURVE25519_DALEK_BACKEND = { value = "serial", force = true }
 # Cargo passes this to all child processes, including tests and cargo run.
 # An explicit MALLOC_CONF (even empty) keeps precedence.
 MALLOC_CONF = { value = "thp:always", force = false }
+
+# Include the selection in Cargo's artifact fingerprint on the affected CPU.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ['--cfg=curve25519_dalek_backend="serial"']
