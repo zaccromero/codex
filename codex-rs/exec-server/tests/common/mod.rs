@@ -80,8 +80,15 @@ pub(crate) fn current_test_binary_helper_paths() -> anyhow::Result<(PathBuf, Opt
     Ok((current_exe, codex_linux_sandbox_exe))
 }
 
+fn fixture_args() -> impl Iterator<Item = String> {
+    codex_utils_process::startup_args_os().map(|arg| {
+        arg.into_string()
+            .expect("exec-server fixture requires UTF-8 arguments")
+    })
+}
+
 fn maybe_run_delayed_output_after_exit_from_test_binary() {
-    let mut args = env::args();
+    let mut args = fixture_args();
     let _program = args.next();
     let Some(command) = args.next() else {
         return;
@@ -157,7 +164,7 @@ fn run_delayed_output_after_exit_child(release_path: &Path) {
 }
 
 fn maybe_run_exec_server_from_test_binary(guard: Option<&TestBinaryDispatchGuard>) {
-    let mut args = env::args();
+    let mut args = fixture_args();
     let _program = args.next();
     let Some(command) = args.next() else {
         return;

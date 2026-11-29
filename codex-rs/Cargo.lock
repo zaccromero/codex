@@ -2402,6 +2402,7 @@ dependencies = [
  "codex-utils-absolute-path",
  "codex-utils-cargo-bin",
  "codex-utils-path-uri",
+ "codex-utils-process",
  "pretty_assertions",
  "similar",
  "tempfile",
@@ -2425,6 +2426,7 @@ dependencies = [
  "codex-utils-absolute-path",
  "codex-utils-cargo-bin",
  "codex-utils-home-dir",
+ "codex-utils-process",
  "codex-utils-pty",
  "codex-windows-sandbox",
  "dotenvy",
@@ -4067,6 +4069,7 @@ dependencies = [
  "codex-uds",
  "codex-utils-absolute-path",
  "codex-utils-cargo-bin",
+ "codex-utils-process",
  "etherparse",
  "hickory-proto 0.26.3",
  "ignore",
@@ -5157,6 +5160,7 @@ name = "codex-test-binary-support"
 version = "0.0.0"
 dependencies = [
  "codex-arg0",
+ "codex-utils-process",
  "tempfile",
 ]
 
@@ -5621,6 +5625,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "codex-utils-cargo-bin",
+ "codex-utils-process",
  "ctor 0.6.3",
  "filedescriptor",
  "lazy_static",
