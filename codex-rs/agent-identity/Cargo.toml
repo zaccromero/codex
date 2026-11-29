@@ -9,6 +9,10 @@ doctest = false
 name = "codex_agent_identity"
 path = "src/lib.rs"
 
+[[bench]]
+name = "verify_serial_backend"
+harness = false
+
 [lints]
 workspace = true
 

@@ -7,3 +7,7 @@ CARGO_CFG_CURVE25519_DALEK_BACKEND = { value = "serial", force = true }
 # Cargo passes this to all child processes, including tests and cargo run.
 # An explicit MALLOC_CONF (even empty) keeps precedence.
 MALLOC_CONF = { value = "thp:always", force = false }
+
+# Diagnostic branch only. Record the actual rustc invocation for the dependency.
+[term]
+verbose = true
