@@ -1,4 +1,8 @@
 [env]
+# The Nix package copies only codex-rs, so it must carry the same backend
+# policy as builds launched from the repository root.
+CARGO_CFG_CURVE25519_DALEK_BACKEND = { value = "serial", force = true }
+
 # Roughly one arena per four CPUs reduces idle RSS after Linux musl conversations unload.
 JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas_ratio:0.25"
 
