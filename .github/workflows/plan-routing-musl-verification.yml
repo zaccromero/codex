@@ -22,20 +22,14 @@ jobs:
           cache-scope: bazel-${{ github.job }}
           reclaim-disk-space: "true"
 
-      - name: Run native musl process and integration tests
-        id: helpers
+      - name: Install the debugger for the CLI fixture
         shell: bash
         run: |
-          .github/scripts/run-bazel-ci.sh --print-failed-test-logs -- test \
-            --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl \
-            --extra_toolchains=//:linux_x86_64_musl_tests_on_glibc_host_toolchain \
-            --test_output=errors --keep_going -- \
-            //codex-rs/utils/process:process-unit-tests \
-            //codex-rs/exec-server:exec-server-health-test \
-            //codex-rs/exec-server:exec-server-exec_process-test \
-            //codex-rs/exec-server:exec-server-file_system_unix-test \
-            //codex-rs/rmcp-client:rmcp-client-stdio_descriptor_boundary-test
-
+          if ! command -v gdb; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends gdb
+          fi
+          gdb --version
       - name: Locate the interactive worktree test crash
         if: ${{ !cancelled() }}
         shell: bash
@@ -46,3 +40,34 @@ jobs:
             --test_output=errors \
             --run_under='/usr/bin/gdb --batch --return-child-result -ex "set disable-randomization off" -ex run -ex "thread apply all bt 8" --args' \
             -- //codex-rs/cli:cli-worktree-test
+
+      - name: Check Linux filesystem timestamps
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          .github/scripts/run-bazel-ci.sh --print-failed-test-logs -- test \
+            --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl \
+            --extra_toolchains=//:linux_x86_64_musl_tests_on_glibc_host_toolchain \
+            --test_output=errors -- //codex-rs/exec-server:exec-server-file_system_unix-test
+
+  integration:
+    name: Native musl app-server and core integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/prepare-bazel-ci
+        with:
+          target: x86_64-unknown-linux-musl
+          cache-scope: bazel-test
+          reclaim-disk-space: "true"
+      - name: Run the two integration suites
+        shell: bash
+        run: |
+          .github/scripts/run-bazel-ci.sh --print-failed-test-logs -- test \
+            --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl \
+            --extra_toolchains=//:linux_x86_64_musl_tests_on_glibc_host_toolchain \
+            --test_output=errors --keep_going -- \
+            //codex-rs/app-server:app-server-all-test //codex-rs/core:core-all-test
