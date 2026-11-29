@@ -12,6 +12,10 @@ CFLAGS_aarch64_pc_windows_msvc = "-DCURL_ENABLE_NTLM"
 CFLAGS_x86_64_pc_windows_gnullvm = "-DCURL_ENABLE_NTLM"
 CFLAGS_x86_64_pc_windows_msvc = "-DCURL_ENABLE_NTLM"
 
+# Keep this fingerprint in standalone source packages as well.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ['--cfg=curve25519_dalek_backend="serial"']
+
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "link-arg=/STACK:8388608", "-C", "target-feature=+crt-static"]
 

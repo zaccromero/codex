@@ -8,6 +8,10 @@ CARGO_CFG_CURVE25519_DALEK_BACKEND = { value = "serial", force = true }
 # An explicit MALLOC_CONF (even empty) keeps precedence.
 MALLOC_CONF = { value = "thp:always", force = false }
 
+# Include the selection in Cargo's artifact fingerprint on the affected CPU.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ['--cfg=curve25519_dalek_backend="serial"']
+
 # Diagnostic branch only. Record the actual rustc invocation for the dependency.
 [term]
 verbose = true
