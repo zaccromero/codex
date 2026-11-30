@@ -228,7 +228,7 @@ def codex_rust_crate(
         extra_binaries_non_windows = [],
         run_tests_with_wine_exec = False,
         integration_test_tags = {},
-        integration_test_args_by_target = {}):
+        single_threaded_integration_tests = []):
     """Defines a Rust crate with library, binaries, and tests wired for Bazel + Cargo parity.
 
     The macro mirrors Cargo conventions: it builds a library when `src/` exists,
@@ -298,7 +298,7 @@ def codex_rust_crate(
             Wine-exec variant for each integration test. Variants inherit the
             native test's timeout, tags, and shard count.
         integration_test_tags: Additional tags keyed by the generated native integration test name.
-        integration_test_args_by_target: Additional libtest arguments keyed by integration test name.
+        single_threaded_integration_tests: Integration test targets whose cases must run sequentially.
     """
     test_env = {
         # The launcher resolves an absolute workspace root at runtime so
@@ -558,6 +558,12 @@ def codex_rust_crate(
         for binary_label, env_var in (cargo_env_runfiles | non_windows_cargo_env_runfiles).items()
     }
 
+    integration_test_kwargs = {}
+    if integration_test_args:
+        integration_test_kwargs["args"] = integration_test_args
+    if integration_test_timeout:
+        integration_test_kwargs["timeout"] = integration_test_timeout
+
     for test in native.glob(["tests/*.rs"], allow_empty = True):
         test_file_stem = test.removeprefix("tests/").removesuffix(".rs")
         test_crate_name = test_file_stem.replace("-", "_")
@@ -567,13 +573,7 @@ def codex_rust_crate(
         windows_cross_test_binary = test_name + "-windows-cross-bin"
         integration_tags = test_tags + integration_test_tags.get(test_name, [])
 
-        integration_test_kwargs = {}
-        test_args = integration_test_args + integration_test_args_by_target.get(test_name, [])
-        if test_args:
-            integration_test_kwargs["args"] = test_args
-        if integration_test_timeout:
-            integration_test_kwargs["timeout"] = integration_test_timeout
-
+        single_threaded = test_name in single_threaded_integration_tests
         test_kwargs = {}
         test_kwargs.update(integration_test_kwargs)
         test_shard_count = _test_shard_count(test_shard_counts, test_name)
@@ -585,6 +585,8 @@ def codex_rust_crate(
             # --noenable_runfiles and usually has only a runfiles manifest.
             test_kwargs["shard_count"] = test_shard_count
             test_kwargs["flaky"] = True
+        elif single_threaded:
+            test_kwargs["args"] = (integration_test_args or []) + ["--test-threads=1"]
 
         integration_test_binary = test_name + "-bin"
 
@@ -639,7 +641,7 @@ def codex_rust_crate(
                 # manifest-only platforms.
                 runfile_env = integration_test_cargo_env_runfiles,
                 test_bin = ":" + integration_test_binary,
-                test_threads = test_threads,
+                test_threads = 1 if single_threaded else test_threads,
                 workspace_root_marker = "//codex-rs/utils/cargo-bin:repo_root.marker",
                 target_compatible_with = WINDOWS_GNULLVM_INCOMPATIBLE,
                 tags = integration_tags,
@@ -712,6 +714,7 @@ def codex_rust_crate(
                 env = test_env,
                 runfile_env = wine_runfile_env,
                 test_bin = "//codex-rs/exec-server/testing:wine-exec-test-runner",
+                test_threads = 1 if single_threaded else 0,
                 workspace_root_marker = "//codex-rs/utils/cargo-bin:repo_root.marker",
                 target_compatible_with = WINE_TEST_TARGET_COMPATIBLE_WITH,
                 # This wrapper has no Rust sources and transitions a data
@@ -751,6 +754,7 @@ def codex_rust_crate(
             env = integration_test_cargo_env,
             runfile_env = integration_test_cargo_env_runfiles,
             test_bin = ":" + windows_cross_test_binary,
+            test_threads = 1 if single_threaded else 0,
             workspace_root_marker = "//codex-rs/utils/cargo-bin:repo_root.marker",
             target_compatible_with = WINDOWS_GNULLVM_ONLY,
             tags = integration_tags,
