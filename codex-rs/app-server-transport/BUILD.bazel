@@ -3,4 +3,6 @@ load("//:defs.bzl", "codex_rust_crate")
 codex_rust_crate(
     name = "app-server-transport",
     crate_name = "codex_app_server_transport",
+    # Each remote-control case owns a listener and a background client.
+    test_tags = ["cpu:4"],
 )

@@ -226,7 +226,9 @@ def codex_rust_crate(
         unit_test_timeout = None,
         extra_binaries = [],
         extra_binaries_non_windows = [],
-        run_tests_with_wine_exec = False):
+        run_tests_with_wine_exec = False,
+        integration_test_tags = {},
+        single_threaded_integration_tests = []):
     """Defines a Rust crate with library, binaries, and tests wired for Bazel + Cargo parity.
 
     The macro mirrors Cargo conventions: it builds a library when `src/` exists,
@@ -295,6 +297,8 @@ def codex_rust_crate(
         run_tests_with_wine_exec: Boolean, defaults to False. Whether to emit a
             Wine-exec variant for each integration test. Variants inherit the
             native test's timeout, tags, and shard count.
+        integration_test_tags: Additional tags keyed by the generated native integration test name.
+        single_threaded_integration_tests: Integration test targets whose cases must run sequentially.
     """
     test_env = {
         # The launcher resolves an absolute workspace root at runtime so
@@ -567,7 +571,9 @@ def codex_rust_crate(
         if not test_name.endswith("-test"):
             test_name += "-test"
         windows_cross_test_binary = test_name + "-windows-cross-bin"
+        integration_tags = test_tags + integration_test_tags.get(test_name, [])
 
+        single_threaded = test_name in single_threaded_integration_tests
         test_kwargs = {}
         test_kwargs.update(integration_test_kwargs)
         test_shard_count = _test_shard_count(test_shard_counts, test_name)
@@ -579,6 +585,8 @@ def codex_rust_crate(
             # --noenable_runfiles and usually has only a runfiles manifest.
             test_kwargs["shard_count"] = test_shard_count
             test_kwargs["flaky"] = True
+        elif single_threaded:
+            test_kwargs["args"] = (integration_test_args or []) + ["--test-threads=1"]
 
         integration_test_binary = test_name + "-bin"
 
@@ -620,7 +628,7 @@ def codex_rust_crate(
                 ],
                 rustc_env = test_rustc_env,
                 target_compatible_with = WINDOWS_GNULLVM_INCOMPATIBLE,
-                tags = test_tags + ["manual"],
+                tags = integration_tags + ["manual"],
                 version = crate_version,
             )
 
@@ -633,10 +641,10 @@ def codex_rust_crate(
                 # manifest-only platforms.
                 runfile_env = integration_test_cargo_env_runfiles,
                 test_bin = ":" + integration_test_binary,
-                test_threads = test_threads,
+                test_threads = 1 if single_threaded else test_threads,
                 workspace_root_marker = "//codex-rs/utils/cargo-bin:repo_root.marker",
                 target_compatible_with = WINDOWS_GNULLVM_INCOMPATIBLE,
-                tags = test_tags,
+                tags = integration_tags,
                 **test_kwargs
             )
         else:
@@ -662,7 +670,7 @@ def codex_rust_crate(
                 rustc_env = test_rustc_env,
                 env = integration_test_cargo_env,
                 target_compatible_with = WINDOWS_GNULLVM_INCOMPATIBLE,
-                tags = test_tags,
+                tags = integration_tags,
                 version = crate_version,
                 **test_kwargs
             )
@@ -706,11 +714,12 @@ def codex_rust_crate(
                 env = test_env,
                 runfile_env = wine_runfile_env,
                 test_bin = "//codex-rs/exec-server/testing:wine-exec-test-runner",
+                test_threads = 1 if single_threaded else 0,
                 workspace_root_marker = "//codex-rs/utils/cargo-bin:repo_root.marker",
                 target_compatible_with = WINE_TEST_TARGET_COMPATIBLE_WITH,
                 # This wrapper has no Rust sources and transitions a data
                 # dependency to a Windows toolchain the lint does not register.
-                tags = test_tags + ["no-argument-comment-lint"],
+                tags = integration_tags + ["no-argument-comment-lint"],
                 **wine_test_kwargs
             )
 
@@ -735,7 +744,7 @@ def codex_rust_crate(
             rustc_env = test_rustc_env,
             env = integration_test_cargo_env,
             target_compatible_with = WINDOWS_GNULLVM_ONLY,
-            tags = test_tags + ["manual"],
+            tags = integration_tags + ["manual"],
             version = crate_version,
         )
 
@@ -745,9 +754,10 @@ def codex_rust_crate(
             env = integration_test_cargo_env,
             runfile_env = integration_test_cargo_env_runfiles,
             test_bin = ":" + windows_cross_test_binary,
+            test_threads = 1 if single_threaded else 0,
             workspace_root_marker = "//codex-rs/utils/cargo-bin:repo_root.marker",
             target_compatible_with = WINDOWS_GNULLVM_ONLY,
-            tags = test_tags,
+            tags = integration_tags,
             **windows_cross_test_kwargs
         )
 

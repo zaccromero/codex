@@ -104,14 +104,16 @@ enum AgentMessageWake {
     Disabled,
 }
 
-#[test_case(WakeBoundary::Interrupt, AgentMessageWake::Enabled; "interrupt_during_discovery")]
-#[test_case(WakeBoundary::Plan, AgentMessageWake::Enabled; "plan_mode_during_discovery")]
-#[test_case(WakeBoundary::Interrupt, AgentMessageWake::Disabled; "disabled_interrupt_preserves_status_and_explicit_followup")]
-#[test_case(WakeBoundary::Plan, AgentMessageWake::Disabled; "disabled_plan_allows_explicit_followup")]
+#[test_case(WakeBoundary::Interrupt, AgentMessageWake::Enabled, false; "interrupt_during_discovery")]
+#[test_case(WakeBoundary::Plan, AgentMessageWake::Enabled, false; "plan_mode_during_discovery")]
+#[test_case(WakeBoundary::Interrupt, AgentMessageWake::Disabled, true; "disabled_interrupt_preserves_status_and_explicit_followup")]
+#[test_case(WakeBoundary::Plan, AgentMessageWake::Disabled, true; "disabled_plan_allows_explicit_followup")]
+#[test_case(WakeBoundary::Plan, AgentMessageWake::Enabled, true; "enabled_plan_allows_explicit_followup")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_agent_message_wake_respects_control_changes(
     boundary: WakeBoundary,
     setting: AgentMessageWake,
+    trigger_turn: bool,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
@@ -122,16 +124,20 @@ async fn pending_agent_message_wake_respects_control_changes(
     let response = responses::sse(vec![answer, responses::ev_completed("response")]);
     // The third response also lets a regressed wake finish, so the turn-count
     // assertion below fails instead of waiting for that unwanted turn.
-    let expected_requests = if wakes_on_agent_messages { 3 } else { 2 };
-    let mock = responses::mount_sse_sequence(&server, vec![response; expected_requests]).await;
+    let expected_requests = if trigger_turn { 2 } else { 3 };
+    let in_plan = matches!(boundary, WakeBoundary::Plan);
+    let total_requests = expected_requests + usize::from(in_plan);
+    let mock = responses::mount_sse_sequence(&server, vec![response; total_requests]).await;
     let barriers = Arc::new(WakeBarriers::default());
     let release_completion = barriers.completion.arm();
     let mut extensions = ExtensionRegistryBuilder::new();
     extensions.turn_lifecycle_contributor(barriers.clone());
     extensions.thread_lifecycle_contributor(Arc::new(ThreadIdle));
     let test = test_codex()
+        .with_model("gpt-5.2")
         .with_extensions(Arc::new(extensions.build()))
         .with_config(move |config| {
+            config.plan_mode_model = Some("gpt-6.2-astra".into());
             for feature in [Feature::Collab, Feature::MultiAgentV2] {
                 config.features.enable(feature).expect("enable agent mail");
             }
@@ -144,6 +150,7 @@ async fn pending_agent_message_wake_respects_control_changes(
         })
         .build_with_auto_env(&server)
         .await?;
+    let coding_mode = test.codex.config_snapshot().await.collaboration_mode;
     let input = |text: &str| {
         TurnInputRequest::user_input(vec![UserInput::Text {
             text: text.to_owned(),
@@ -166,7 +173,6 @@ async fn pending_agent_message_wake_respects_control_changes(
     )
     .await?;
 
-    let trigger_turn = matches!(setting, AgentMessageWake::Disabled);
     let mail = |text: &str| Op::InterAgentCommunication {
         communication: InterAgentCommunication::new(
             AgentPath::root().join("worker").expect("valid worker path"),
@@ -198,7 +204,7 @@ async fn pending_agent_message_wake_respects_control_changes(
     .await?;
     // Queue-only mail allows an idle notification before discovery. Explicit
     // follow-ups suppress it until they have been delivered.
-    if wakes_on_agent_messages {
+    if !trigger_turn {
         ThreadIdle::wait(&test.codex).await;
     }
 
@@ -206,7 +212,7 @@ async fn pending_agent_message_wake_respects_control_changes(
         WakeBoundary::Interrupt => {
             let previous_status = test.codex.agent_status().await;
             test.codex.submit(Op::Interrupt).await?;
-            if !wakes_on_agent_messages {
+            if trigger_turn {
                 test.codex
                     .update_thread_settings(ThreadSettingsOverrides::default())
                     .await?;
@@ -238,7 +244,7 @@ async fn pending_agent_message_wake_respects_control_changes(
         .send(())
         .expect("control change must complete while wake discovery is paused");
 
-    let (mail_request_index, final_turn_id) = if wakes_on_agent_messages {
+    let (mail_request_index, final_turn_id) = if !trigger_turn {
         // StartIfIdle cannot replace the reserved wake. Acceptance is the barrier
         // proving that the pending wake relinquished admission; no sleep is needed.
         let user_turn_id = timeout(Duration::from_secs(10), async {
@@ -296,7 +302,7 @@ async fn pending_agent_message_wake_respects_control_changes(
         ThreadIdle::wait(&test.codex).await;
         (2, next_user_turn_id)
     } else {
-        // With the feature disabled, explicit follow-ups still run. In the
+        // Explicit follow-ups run with either feature setting. In the
         // interrupt case, the second follow-up also delivers the preserved first.
         let EventMsg::TurnComplete(completed) = wait_for_event(
             &test.codex,
@@ -309,10 +315,44 @@ async fn pending_agent_message_wake_respects_control_changes(
         ThreadIdle::wait(&test.codex).await;
         (1, completed.turn_id)
     };
+    if in_plan {
+        let requests = mock.requests();
+        assert_eq!(requests.len(), expected_requests);
+        assert_eq!(requests[0].body_json()["model"], "gpt-5.2");
+        assert_eq!(
+            requests[mail_request_index].body_json()["model"],
+            "gpt-6.2-astra"
+        );
+        let saved_mode = test.codex.config_snapshot().await.collaboration_mode;
+        assert_eq!(saved_mode.mode, ModeKind::Plan);
+        assert_eq!(saved_mode.model(), coding_mode.model());
+        test.codex
+            .update_thread_settings(ThreadSettingsOverrides {
+                collaboration_mode: Some(coding_mode.clone()),
+                ..Default::default()
+            })
+            .await?;
+        let TurnInputSubmission::Started { turn_id, .. } = test
+            .codex
+            .start_or_steer_turn(input("Continue after leaving Plan Mode."))
+            .await?
+        else {
+            anyhow::bail!("leaving Plan Mode must allow a coding turn");
+        };
+        wait_for_event(
+            &test.codex,
+            |event| matches!(event, EventMsg::TurnComplete(done) if done.turn_id == turn_id),
+        )
+        .await;
+        assert_eq!(
+            mock.requests()[expected_requests].body_json()["model"],
+            coding_mode.model()
+        );
+    }
     test.codex.shutdown_and_wait().await?;
 
     let requests = responses::received_responses_requests(&server).await;
-    assert_eq!(requests.len(), expected_requests);
+    assert_eq!(requests.len(), total_requests);
     assert_eq!(
         requests[mail_request_index].body_json()["client_metadata"]["turn_id"],
         final_turn_id

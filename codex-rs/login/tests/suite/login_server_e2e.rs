@@ -602,7 +602,7 @@ async fn oauth_access_denied_unknown_reason_uses_generic_error_page() -> Result<
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn falls_back_to_registered_fallback_port_when_default_port_is_in_use() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
@@ -634,8 +634,6 @@ async fn falls_back_to_registered_fallback_port_when_default_port_is_in_use() ->
         })
     };
 
-    let (issuer_addr, _issuer_handle) = start_mock_issuer(WORKSPACE_ID_ALLOWED);
-    let issuer = format!("http://{}:{}", issuer_addr.ip(), issuer_addr.port());
     let tmp = tempdir()?;
 
     let mut opts = ServerOptions::new(
@@ -646,7 +644,7 @@ async fn falls_back_to_registered_fallback_port_when_default_port_is_in_use() ->
         AuthKeyringBackendKind::default(),
         codex_login::test_support::transport_default_auth_route_config(),
     );
-    opts.issuer = issuer;
+    opts.issuer = format!("http://127.0.0.1:{DEFAULT_LOGIN_PORT}");
     opts.open_browser = false;
     opts.force_state = Some("fallback_state".to_string());
 

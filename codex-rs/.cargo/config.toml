@@ -1,4 +1,8 @@
 [env]
+# The Nix package copies only codex-rs, so it must carry the same backend
+# policy as builds launched from the repository root.
+CARGO_CFG_CURVE25519_DALEK_BACKEND = { value = "serial", force = true }
+
 # Roughly one arena per four CPUs reduces idle RSS after Linux musl conversations unload.
 JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas_ratio:0.25"
 
@@ -7,6 +11,10 @@ CFLAGS_aarch64_pc_windows_gnullvm = "-DCURL_ENABLE_NTLM"
 CFLAGS_aarch64_pc_windows_msvc = "-DCURL_ENABLE_NTLM"
 CFLAGS_x86_64_pc_windows_gnullvm = "-DCURL_ENABLE_NTLM"
 CFLAGS_x86_64_pc_windows_msvc = "-DCURL_ENABLE_NTLM"
+
+# Keep this fingerprint in standalone source packages as well.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ['--cfg=curve25519_dalek_backend="serial"']
 
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "link-arg=/STACK:8388608", "-C", "target-feature=+crt-static"]

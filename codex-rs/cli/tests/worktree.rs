@@ -148,6 +148,8 @@ async fn daemon_worktree_start_and_fork_bind_owner_before_turn() -> anyhow::Resu
 }
 
 async fn worktree_start_and_fork(backend: &str) -> anyhow::Result<()> {
+    // Direct stderr survives a native test-process crash before libtest flushes its capture.
+    let _ = writeln!(std::io::stderr(), "worktree {backend}: preparing fixture");
     // Leave room for the local control socket on Unix platforms with short sun_path limits.
     #[cfg(unix)]
     let root = tempfile::Builder::new().tempdir_in("/tmp")?;
@@ -173,6 +175,7 @@ async fn worktree_start_and_fork(backend: &str) -> anyhow::Result<()> {
         "committed destination instructions",
     )?;
     let server = MockServer::start().await;
+    let _ = writeln!(std::io::stderr(), "worktree {backend}: mock server ready");
     fs::create_dir(source.join(".codex"))?;
     fs::write(
         source.join(".codex/config.toml"),
@@ -442,6 +445,10 @@ trust_level = "trusted"
             .await?;
             assert!(!home.join("worktrees").exists());
         }
+        let _ = writeln!(
+            std::io::stderr(),
+            "worktree {backend}: launching PTY, fork={fork}"
+        );
         let spawned = codex_utils_pty::spawn_pty_process(
             &program.to_string_lossy(),
             &args,

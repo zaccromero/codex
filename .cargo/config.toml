@@ -1,5 +1,13 @@
 [env]
+# curve25519-dalek 4.1.3's build script reads this value and emits the backend cfg.
+# Keep nightly x86-64 builds on RustSec's serial workaround for RUSTSEC-2026-0620.
+CARGO_CFG_CURVE25519_DALEK_BACKEND = { value = "serial", force = true }
+
 # Ask compatible jemalloc processes for transparent huge pages.
 # Cargo passes this to all child processes, including tests and cargo run.
 # An explicit MALLOC_CONF (even empty) keeps precedence.
 MALLOC_CONF = { value = "thp:always", force = false }
+
+# Include the selection in Cargo's artifact fingerprint on the affected CPU.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ['--cfg=curve25519_dalek_backend="serial"']

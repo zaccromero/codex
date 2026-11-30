@@ -40,20 +40,9 @@ const HELPER_EXE: &str = "/proc/self/exe";
 /// Before Rust initializes argv (notably musl constructors), read the kernel's
 /// command line so re-execution can dispatch before registering the helper.
 pub fn init_spawn_helper(args: impl IntoIterator<Item = std::ffi::OsString>) {
-    use std::os::unix::ffi::OsStringExt;
-
-    let mut args = args.into_iter().collect::<Vec<_>>();
+    let args = codex_utils_process::linux_args_or_procfs(args);
     if args.is_empty() {
-        let Ok(command_line) = std::fs::read("/proc/self/cmdline") else {
-            return;
-        };
-        let Some(command_line) = command_line.strip_suffix(&[0]) else {
-            return;
-        };
-        args = command_line
-            .split(|byte| *byte == 0)
-            .map(|arg| std::ffi::OsString::from_vec(arg.to_vec()))
-            .collect();
+        return;
     }
     let mut args = args.into_iter().skip(1);
     if args.next().as_deref() == Some(std::ffi::OsStr::new(HELPER_ARG)) {

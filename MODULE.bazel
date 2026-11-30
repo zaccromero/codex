@@ -385,6 +385,14 @@ crate.from_cargo(
 bazel_dep(name = "zstd", version = "1.5.7.bcr.2")
 
 crate.annotation(
+    # Match the Cargo workaround for RUSTSEC-2026-0620, including nightly tools.
+    build_script_env = {"CARGO_CFG_CURVE25519_DALEK_BACKEND": "serial"},
+    crate = "curve25519-dalek",
+    patch_args = ["-p1"],
+    patches = ["//patches:verify_dalek_backend.patch"],
+    version = "4.1.3",
+)
+crate.annotation(
     # Debug builds must also embed assets instead of reading the worker's source tree.
     crate = "rust-embed",
     crate_features = ["debug-embed"],

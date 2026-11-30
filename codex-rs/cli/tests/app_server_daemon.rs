@@ -66,10 +66,11 @@ fn managed_daemon_restarts_from_deleted_working_directory() -> Result<()> {
         .path()
         .join("app-server-daemon/app-server-updater.sock");
     let deadline = Instant::now() + Duration::from_secs(30);
-    while std::os::unix::net::UnixStream::connect(&updater_socket).is_err() {
+    while let Err(error) = std::os::unix::net::UnixStream::connect(&updater_socket) {
         ensure!(
             Instant::now() < deadline,
-            "replacement updater did not become ready"
+            "replacement updater did not become ready at {}: {error}",
+            updater_socket.display()
         );
         std::thread::sleep(Duration::from_millis(50));
     }

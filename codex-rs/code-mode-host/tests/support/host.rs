@@ -21,7 +21,7 @@ impl HostHarness {
             .args(["--listen", listen_url])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .kill_on_drop(/*kill_on_drop*/ true)
             .spawn()
             .context("failed to start code-mode host")?;
@@ -29,12 +29,18 @@ impl HostHarness {
             .stdout
             .take()
             .context("code-mode host stdout was not captured")?;
-        let endpoint = timeout(
-            Duration::from_secs(/*secs*/ 10),
-            BufReader::new(stdout).lines().next_line(),
-        )
-        .await
-        .context("timed out waiting for code-mode host endpoint")??
+        let mut lines = BufReader::new(stdout).lines();
+        let ready = lines.next_line();
+        // Bazel enforces the target deadline. Plain cargo test needs its own
+        // startup deadline if the child stays alive without publishing a line.
+        let endpoint = if std::env::var_os("BAZEL_TEST").is_some() {
+            ready.await
+        } else {
+            timeout(Duration::from_secs(/*secs*/ 10), ready)
+                .await
+                .context("timed out waiting for code-mode host endpoint")?
+        }
+        .context("failed to read code-mode host endpoint")?
         .context("code-mode host exited before publishing its endpoint")?;
         let expected_scheme = if listen_url.starts_with("grpc://") {
             "http"
