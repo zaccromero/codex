@@ -21,6 +21,7 @@ use pretty_assertions::assert_eq;
 use std::collections::HashMap;
 use std::fs;
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::os::windows::io::AsRawHandle;
@@ -67,9 +68,10 @@ const LEGACY_FIXTURE_TEST: &str =
 const ASSERT_NO_CONSOLE: &str = r#"Add-Type -ErrorAction Stop 'using System; using System.Runtime.InteropServices; public class ConsoleProbe { [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); }'; if ([ConsoleProbe]::GetConsoleWindow() -ne [IntPtr]::Zero) { throw 'piped sandbox process unexpectedly has a console' };"#;
 
 fn legacy_process_test_guard() -> MutexGuard<'static, ()> {
+    // This lock serializes launches. Each test owns its own fixture state.
     LEGACY_PROCESS_TEST_LOCK
         .lock()
-        .expect("legacy Windows sandbox process test lock poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn current_thread_runtime() -> tokio::runtime::Runtime {
@@ -782,8 +784,22 @@ fn legacy_capture_emits_output_and_preserves_descendant_after_normal_exit() {
         /*cancellation*/ None,
     )
     .expect("run legacy capture fixture");
+    println!("capture native exit_code={}", result.exit_code);
+    println!("capture native timed_out={}", result.timed_out);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    println!("capture native stdout={stdout:?} stderr={stderr:?}");
     let descendant_pid = fs::read_to_string(&ready_marker)
-        .expect("read descendant pid")
+        .unwrap_or_else(|error| {
+            let mut stderr = Vec::new();
+            if let Ok(file) = fs::File::open(cwd.join("descendant.stderr")) {
+                let _ = file.take(4096).read_to_end(&mut stderr);
+            }
+            panic!(
+                "reading descendant PID: {error}; descendant stderr: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+        })
         .trim()
         .parse()
         .expect("parse descendant pid");
@@ -791,11 +807,6 @@ fn legacy_capture_emits_output_and_preserves_descendant_after_normal_exit() {
     fs::write(&release_marker, "release").expect("release descendant after root exit");
     let descendant_process = descendant_process.expect("open descendant after normal capture exit");
 
-    println!("capture native exit_code={}", result.exit_code);
-    println!("capture native timed_out={}", result.timed_out);
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    println!("capture native stderr={stderr:?}");
     assert_eq!(result.exit_code, 0, "stdout={stdout:?} stderr={stderr:?}");
     assert!(
         stdout.contains("LEGACY-CAPTURE-DIRECT"),
