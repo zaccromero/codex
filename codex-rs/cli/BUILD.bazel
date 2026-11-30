@@ -13,6 +13,10 @@ codex_rust_crate(
     extra_binaries = [
         "//codex-rs/bwrap:bwrap",
     ],
+    # Each lifecycle case starts its own server and updater inside the reserved CPUs.
+    integration_test_args_by_target = {
+        "cli-app_server_daemon-test": ["--test-threads=1"],
+    },
     # These suites run several CLI and daemon processes with live readiness deadlines.
     integration_test_tags = {
         "cli-app_server_daemon-test": ["cpu:4"],
