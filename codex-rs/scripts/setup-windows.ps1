@@ -235,7 +235,7 @@ Write-Host "==> Building workspace (cargo build)" -ForegroundColor Cyan
 pushd "$PSScriptRoot\.." | Out-Null
 try {
   # Clear RUSTFLAGS if coming from constrained environments
-  $env:RUSTFLAGS = ''
+  $env:RUSTFLAGS = $null
   Enter-VsDevShell
   & cargo build
 }

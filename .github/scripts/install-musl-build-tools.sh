@@ -263,8 +263,14 @@ echo "${target_cxx_var}=${cxx}" >> "$GITHUB_ENV"
 
 # Fold identical code and pack relocations for x86-64 musl release packages.
 if [[ "${TARGET}" == "x86_64-unknown-linux-musl" && "${CODEX_MUSL_RELEASE_LINK_FLAGS:-}" == "1" ]]; then
-  link_flags=(-Cllvm-args=--addrsig -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--icf=safe,-z,pack-relative-relocs)
-  echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }${link_flags[*]}" >> "$GITHUB_ENV"
+  # RUSTFLAGS supersedes Cargo's target configuration, including the serial backend.
+  release_flags=(
+    -Cllvm-args=--addrsig
+    -Clink-arg=-fuse-ld=lld
+    -Clink-arg=-Wl,--icf=safe,-z,pack-relative-relocs
+    '--cfg=curve25519_dalek_backend="serial"'
+  )
+  echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }${release_flags[*]}" >> "$GITHUB_ENV"
 fi
 
 cargo_linker_var="CARGO_TARGET_${TARGET^^}_LINKER"
