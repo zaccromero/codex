@@ -47,4 +47,5 @@ ignore = [
     "RUSTSEC-2026-0549", # hickory-proto 0.25.2 via rama-dns/rama-tcp in codex-network-proxy; affected DNSSEC validation is disabled; reassess before enabling DNSSEC; remove when the Rama upgrade uses Hickory >=0.26.2
     "RUSTSEC-2026-0550", # hickory-proto 0.25.2 via rama-dns/rama-tcp in codex-network-proxy; affected DNSSEC validation is disabled; reassess before enabling DNSSEC; remove when the Rama upgrade uses Hickory >=0.26.2
     "RUSTSEC-2026-0551", # hickory-proto 0.25.2 via rama-dns/rama-tcp in codex-network-proxy; affected DNSSEC validation is disabled; reassess before enabling DNSSEC; remove when the Rama upgrade uses Hickory >=0.26.2
+    "RUSTSEC-2026-0620", # Verified serial backend for curve25519-dalek 4.1.3. See the parent allowlist in deny.toml. Remove when parents support the patched version.
 ]

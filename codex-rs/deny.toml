@@ -118,6 +118,8 @@ ignore = [
     { id = "RUSTSEC-2026-0549", reason = "hickory-proto 0.25.2 via rama-dns/rama-tcp in codex-network-proxy; affected DNSSEC validation is disabled; reassess before enabling DNSSEC; remove when the Rama upgrade uses Hickory >=0.26.2" },
     { id = "RUSTSEC-2026-0550", reason = "hickory-proto 0.25.2 via rama-dns/rama-tcp in codex-network-proxy; affected DNSSEC validation is disabled; reassess before enabling DNSSEC; remove when the Rama upgrade uses Hickory >=0.26.2" },
     { id = "RUSTSEC-2026-0551", reason = "hickory-proto 0.25.2 via rama-dns/rama-tcp in codex-network-proxy; affected DNSSEC validation is disabled; reassess before enabling DNSSEC; remove when the Rama upgrade uses Hickory >=0.26.2" },
+    # Native x86-64 Cargo and Bazel builds verified the serial backend on 2026-11-29.
+    { id = "RUSTSEC-2026-0620", allow = ["crypto_box@0.9.1", "ed25519-dalek@2.2.0", "x25519-dalek@2.0.1"], reason = "Cargo and Bazel select the serial backend for curve25519-dalek 4.1.3. Remove when the dependency graph can use patched 5.1.0 or newer." },
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.

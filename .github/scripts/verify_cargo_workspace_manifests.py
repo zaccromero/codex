@@ -7,6 +7,7 @@ Checks:
 - Crates opt into `[lints] workspace = true`.
 - Crate names follow the codex-rs directory naming conventions.
 - Workspace manifests do not introduce workspace crate feature toggles.
+- A serial-backend advisory exception covers only the verified crate version.
 """
 
 from __future__ import annotations
@@ -33,6 +34,10 @@ INTERNAL_DEPENDENCY_FEATURE_EXCEPTIONS = {}
 
 
 def main() -> int:
+    if error := curve25519_exception_error(CARGO_RS_ROOT):
+        print(error, file=sys.stderr)
+        return 1
+
     internal_package_names = workspace_package_names()
     used_manifest_feature_exceptions: set[str] = set()
     used_optional_dependency_exceptions: set[tuple[str, str, str]] = set()
@@ -99,6 +104,46 @@ def main() -> int:
             print(f"  - {error}")
 
     return 1
+
+
+def curve25519_exception_error(workspace: Path) -> str | None:
+    advisory = "RUSTSEC-2026-0620"
+    audit_config = load_manifest(workspace / ".cargo/audit.toml")
+    audit_ignores = audit_config["advisories"]["ignore"]
+    deny_ignores = load_manifest(workspace / "deny.toml")["advisories"]["ignore"]
+    in_deny = any(
+        (entry.get("id") if isinstance(entry, dict) else entry) == advisory
+        for entry in deny_ignores
+    )
+    if in_deny != (advisory in audit_ignores):
+        return f"Keep the {advisory} exception in sync across both dependency audits."
+    if not in_deny:
+        return None
+
+    packages = load_manifest(workspace / "Cargo.lock")["package"]
+    copies = [
+        (package["version"], package.get("source"))
+        for package in packages
+        if package["name"] == "curve25519-dalek"
+    ]
+    if copies != [("4.1.3", "registry+https://github.com/rust-lang/crates.io-index")]:
+        return (
+            f"Reassess {advisory}: the verified dependency was "
+            "crates.io curve25519-dalek 4.1.3."
+        )
+    for root in (workspace.parent, workspace):
+        path = root / ".cargo/config.toml"
+        config = load_manifest(path)
+        backend = config.get("env", {}).get("CARGO_CFG_CURVE25519_DALEK_BACKEND")
+        target = config.get("target", {}).get('cfg(target_arch = "x86_64")', {})
+        if backend != {"value": "serial", "force": True} or (
+            '--cfg=curve25519_dalek_backend="serial"' not in target.get("rustflags", [])
+        ):
+            return (
+                f"Reassess {advisory}: {path} must enforce and fingerprint "
+                "the serial backend."
+            )
+    return None
 
 
 def manifest_errors(
