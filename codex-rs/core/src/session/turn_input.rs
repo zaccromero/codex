@@ -23,6 +23,7 @@ use super::turn_context::NewTurnContextOptions;
 use super::turn_context::TurnContext;
 use crate::WithTurnExtensionData;
 use crate::agent::helper_daybreak::turn::HelperTurnAdmission;
+use crate::config::ConstraintResult;
 use crate::context::ContextualUserFragment;
 use crate::context::GuardianSenderMessages;
 use crate::state::ActiveTurn;
@@ -884,7 +885,7 @@ impl Session {
     pub(crate) async fn pending_work_turn_configuration(
         &self,
         turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
-    ) -> Option<SessionConfiguration> {
+    ) -> ConstraintResult<Option<SessionConfiguration>> {
         // Discovery can outlive an interrupt or a settings update. Keep cancellation
         // atomic with admission so newly arriving mail can retry a rejected wake.
         let mut active = self.active_turn.lock().await;
@@ -892,20 +893,34 @@ impl Session {
             .as_ref()
             .is_none_or(|turn| !Arc::ptr_eq(&turn.turn_state, turn_state))
         {
-            return None;
+            return Ok(None);
         }
         let has_trigger_turn = self.input_queue.has_trigger_turn_mailbox_items().await;
         let state = self.state.lock().await;
-        let configuration = &state.session_configuration;
-        if !has_trigger_turn
+        let mut configuration = state.session_configuration.clone();
+        if self.enabled(Feature::WakeOnAgentMessages)
+            && !has_trigger_turn
             && !self.has_outstanding_durable_sleep()
             && !TurnStartKind::Automatic
                 .permits_mode(configuration.step_settings.collaboration_mode.mode)
         {
             *active = None;
-            return None;
+            return Ok(None);
         }
-        Some(configuration.clone())
+        if configuration
+            .planning_model(configuration.step_settings.collaboration_mode.mode)
+            .is_none()
+        {
+            return Ok(Some(configuration));
+        }
+        let catalog = self.services.models_manager.refreshed_model_catalog();
+        match configuration.for_model_turn(catalog.as_deref()) {
+            Ok(turn) => Ok(Some(turn)),
+            Err(error) => {
+                *active = None;
+                Err(error)
+            }
+        }
     }
 
     pub(crate) async fn should_wake_on_agent_messages(&self) -> bool {
