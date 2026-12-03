@@ -35,12 +35,39 @@ fn words(text: &str) -> String {
 
 /// A restriction applies to its own action. In “review without creating a Page”
 /// the object of “without” is Page creation, not the earlier review.
-fn restricts_external_review(text: &str) -> bool {
-    text.split(['.', '!', '?', ';', ',', '\n']).any(|sentence| {
-        words(sentence)
-            .split(" but ")
-            .any(restricts_external_clause)
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExternalRestriction {
+    None,
+    ReviewOnly,
+    ReviewAndStorage,
+}
+
+fn external_restriction(text: &str) -> ExternalRestriction {
+    let mut scope = ExternalRestriction::None;
+    for sentence in text.split(['.', '!', '?', ';', ',', '\n']) {
+        let normalized = words(sentence);
+        for clause in normalized.split(" but ") {
+            if !restricts_external_clause(clause) {
+                continue;
+            }
+            // Only an unambiguous reviewer instruction leaves the separate Page-write grant intact.
+            // Broader or combined privacy restrictions keep the existing conservative write hold.
+            static REVIEWER_ONLY: std::sync::LazyLock<Option<regex_lite::Regex>> =
+                std::sync::LazyLock::new(|| {
+                    regex_lite::Regex::new(
+                    r"^(?:please )?(?:(?:do not|don t|never|avoid|skip|no|refuse|refrain from) (?:(?:use|using|consult|consulting|contact|contacting|the) )?(?:socrates|claude|cursor|grok|(?:external |independent )?review(?:er|ers)?)|(?:do not|don t|never) (?:send|submit|share) (?:it|(?:the|this|my|our) (?:plan|page|proposal|draft)) (?:to|with) (?:socrates|claude|cursor|grok|the (?:external |independent )?reviewer))$"
+                ).ok()
+                });
+            let provider_only = REVIEWER_ONLY
+                .as_ref()
+                .is_some_and(|pattern| pattern.is_match(clause));
+            if !provider_only {
+                return ExternalRestriction::ReviewAndStorage;
+            }
+            scope = ExternalRestriction::ReviewOnly;
+        }
+    }
+    scope
 }
 
 fn restricts_external_clause(clause: &str) -> bool {
@@ -123,7 +150,19 @@ fn restricts_external_clause(clause: &str) -> bool {
         let before = &tokens[..index];
         if denies {
             let after = &tokens[index + 1..];
-            if external_review_action(after)
+            // A product being designed may need to work without a network. A directive
+            // restricting the agent's own network access still blocks both external calls.
+            let product_capability = word == "without"
+                && before
+                    .last()
+                    .is_some_and(|w| matches!(*w, "works" | "operates" | "runs" | "functions"));
+            let page_creation = matches!(after, ["create" | "creating" | "make" | "making", "a", "page", ..] | ["create" | "creating" | "make" | "making", "a", "new", "page", ..])
+                // A second action can carry a separate restriction.
+                && !after.iter().any(|w| matches!(*w, "and" | "or" | "then"));
+            let network_access =
+                has_external_destination(after) && !product_capability && !page_creation;
+            if network_access
+                || external_review_action(after)
                 || matches!(after, ["page" | "pages" | "cloud" | "online" | "remote"])
                 || after.starts_with(&["use", "pages"])
                 || after.starts_with(&["access", "pages"])
@@ -144,7 +183,7 @@ fn restricts_external_clause(clause: &str) -> bool {
                             ..
                         ]
                     ))
-                    && external_review_action(before))
+                    && (external_review_action(before) || has_external_destination(before)))
             {
                 return true;
             }
@@ -169,22 +208,27 @@ fn restricts_external_clause(clause: &str) -> bool {
     false
 }
 
-fn external_review_action(words: &[&str]) -> bool {
-    // A destination applies to handling this material. A request to review
-    // without creating another cloud Page still authorizes the existing review.
-    let destination = words.iter().any(|word| {
+fn has_external_destination(words: &[&str]) -> bool {
+    words.iter().any(|word| {
         matches!(
             *word,
             "public"
                 | "publicly"
                 | "internet"
+                | "web"
+                | "offsite"
                 | "online"
                 | "network"
                 | "cloud"
                 | "remote"
                 | "external"
         )
-    });
+    })
+}
+
+fn external_review_action(words: &[&str]) -> bool {
+    // A destination applies to handling this material. A request to review
+    // without creating another cloud Page still authorizes the existing review.
     let handling = words.iter().any(|word| {
         matches!(
             *word,
@@ -201,7 +245,7 @@ fn external_review_action(words: &[&str]) -> bool {
                 | "host"
         )
     });
-    if destination && (words.len() == 1 || handling) {
+    if has_external_destination(words) && (words.len() == 1 || handling) {
         return true;
     }
     words.iter().any(|word| {
@@ -668,8 +712,8 @@ impl ChatWidget {
             return;
         }
         let normalized = words(text);
-        let local_only = restricts_external_review(text);
-        if local_only {
+        let restriction = external_restriction(text);
+        if restriction != ExternalRestriction::None {
             self.plan_review_gate.restrict_external_review = true;
         } else if permits_external_review(&normalized) {
             self.plan_review_gate.restrict_external_review = false;
@@ -714,7 +758,7 @@ impl ChatWidget {
         ]
         .iter()
         .any(|phrase| normalized.contains(phrase));
-        if prohibits_writes || local_only {
+        if prohibits_writes || restriction == ExternalRestriction::ReviewAndStorage {
             self.plan_review_gate.restrict_writes = true;
         } else if permits_creation
             || ["you may save to pages", "save the plan to pages"]
@@ -829,7 +873,8 @@ impl ChatWidget {
         let request = self.plan_review_gate.title_request.as_deref();
         let title = request.and_then(requested_title);
         let read = tool == "chatgpt_space.read_page" && title.is_some();
-        let create = !self.plan_review_gate.restrict_writes
+        let create = !self.plan_review_gate.restrict_external_review
+            && !self.plan_review_gate.restrict_writes
             && !self.plan_review_gate.restrict_creation
             && tool == "chatgpt_space.create_page"
             && arguments["namespace"] == "plans"

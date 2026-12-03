@@ -2141,6 +2141,12 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
         "Please refrain from using Socrates.",
         "Refuse external review.",
         "Do not put this plan online.",
+        "Do not use the internet.",
+        "Do not take this plan onto the web.",
+        "This plan going online is not allowed.",
+        "Avoid network access.",
+        "No internet connection.",
+        "Review this plan without accessing the network.",
         "Never put the draft in the cloud.",
         "Do not make the Page public.",
         "Do not put it on a remote service.",
@@ -2222,6 +2228,56 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
             .all(|e| !matches!(e, AppEvent::PlanReview(_)))
     );
     assert!(ops.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn native_plan_card_restores_only_the_review_scope_the_owner_reauthorized() {
+    use crate::plan_review::Finding;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Event;
+
+    for (old_scope, may_revise) in [
+        ("Do not send the plan to Socrates.", true),
+        (
+            "Do not send the plan to Socrates. Do not update the Page.",
+            false,
+        ),
+        ("Keep the plan offline. No Socrates review.", false),
+    ] {
+        let (mut chat, mut events, mut ops) = page_review_widget().await;
+        complete_user_message(&mut chat, "restriction", old_scope);
+        begin_review_turn(&mut chat, "held", REVISED_PLAN);
+        assert!(!review_card_shown(&chat));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .all(|e| !matches!(e, AppEvent::PlanReview(_)))
+        );
+        complete_user_message(&mut chat, "grant", "You may use external review.");
+        begin_review_turn(&mut chat, "allowed", REVISED_PLAN);
+        let id = next_native_review(&mut events);
+        chat.advance_plan_review(Event::Start(id));
+        chat.advance_plan_review(Event::Reviewed(
+            id,
+            Ok(ReviewOutcome::Rejected(vec![Finding {
+                id: "coverage".into(),
+                severity: "P1".into(),
+                description: "Cover the failing case.".into(),
+            }])),
+        ));
+        if may_revise {
+            let Op::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+                panic!("expected authorized revision")
+            };
+            assert!(
+                matches!(&items[0],UserInput::Text { text, .. } if text.contains(&format!("Save the revised plan on {REVIEW_PAGE}")))
+            );
+        } else {
+            assert!(
+                ops.try_recv().is_err(),
+                "earlier storage restriction must survive: {old_scope}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
