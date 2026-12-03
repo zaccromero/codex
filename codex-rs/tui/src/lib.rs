@@ -142,6 +142,7 @@ mod image_decode;
 mod markdown_copy;
 mod permission_discovery;
 mod pets;
+mod plan_review;
 mod realtime_call;
 mod security_setup;
 mod worktree_browser;

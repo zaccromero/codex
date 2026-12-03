@@ -87,7 +87,7 @@ async fn plan_draft_footer_snapshot() {
 async fn plan_implementation_popup_snapshot() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
     chat.on_plan_item_completed("- Step 1\n- Step 2\n".to_string());
-    chat.open_plan_implementation_prompt();
+    chat.open_plan_implementation_prompt(uuid::Uuid::nil());
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert_chatwidget_snapshot!("plan_implementation_popup", popup);
@@ -100,7 +100,7 @@ async fn plan_implementation_popup_context_usage_snapshot() {
         /*total_tokens*/ 90_000, /*context_window*/ 100_000,
     )));
     chat.on_plan_item_completed("- Step 1\n- Step 2\n".to_string());
-    chat.open_plan_implementation_prompt();
+    chat.open_plan_implementation_prompt(uuid::Uuid::nil());
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert_chatwidget_snapshot!("plan_implementation_popup_context_usage", popup);
@@ -109,24 +109,11 @@ async fn plan_implementation_popup_context_usage_snapshot() {
 #[tokio::test]
 async fn plan_implementation_popup_yes_emits_submit_message_event() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
-    chat.open_plan_implementation_prompt();
+    chat.open_plan_implementation_prompt(uuid::Uuid::nil());
 
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
 
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
-    let event = rx.try_recv().expect("expected AppEvent");
-    let AppEvent::SubmitUserMessageWithMode {
-        text,
-        collaboration_mode,
-    } = event
-    else {
-        panic!("expected SubmitUserMessageWithMode, got {event:?}");
-    };
-    assert_eq!(
-        text,
-        plan_implementation::PLAN_IMPLEMENTATION_CODING_MESSAGE
-    );
-    assert_eq!(collaboration_mode.mode, Some(ModeKind::Default));
+    assert_matches!(rx.try_recv(), Ok(AppEvent::PlanReview(plan_review_gate::Event::Select(id, plan_review_gate::Choice::Current))) if id == uuid::Uuid::nil());
 }
 
 #[tokio::test]
@@ -135,16 +122,13 @@ async fn plan_implementation_popup_clear_context_emits_clear_submit_event() {
     let plan_markdown = "- Step 1\n- Step 2\n";
     chat.on_plan_item_completed(plan_markdown.to_string());
     let _ = drain_insert_history(&mut rx);
-    chat.open_plan_implementation_prompt();
+    chat.open_plan_implementation_prompt(uuid::Uuid::nil());
 
     chat.handle_key_event(KeyEvent::from(KeyCode::Down));
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
 
     let event = rx.try_recv().expect("expected AppEvent");
-    let AppEvent::ImplementPlanInFreshSession { plan } = event else {
-        panic!("expected ImplementPlanInFreshSession, got {event:?}");
-    };
-    assert_eq!(plan, plan_markdown);
+    assert_matches!(event, AppEvent::PlanReview(plan_review_gate::Event::Select(id, plan_review_gate::Choice::Fresh)) if id == uuid::Uuid::nil());
 }
 
 #[tokio::test]
@@ -154,6 +138,7 @@ async fn plan_implementation_clear_context_requires_default_mode_and_plan() {
         .expect("expected default collaboration mode");
 
     let params = plan_implementation::selection_view_params(
+        uuid::Uuid::nil(),
         /*default_mask*/ None,
         Some("- Step\n"),
         /*clear_context_usage_label*/ None,
@@ -164,6 +149,7 @@ async fn plan_implementation_clear_context_requires_default_mode_and_plan() {
     );
 
     let params = plan_implementation::selection_view_params(
+        uuid::Uuid::nil(),
         Some(default_mask.clone()),
         /*plan_markdown*/ None,
         /*clear_context_usage_label*/ None,
@@ -174,6 +160,7 @@ async fn plan_implementation_clear_context_requires_default_mode_and_plan() {
     );
 
     let params = plan_implementation::selection_view_params(
+        uuid::Uuid::nil(),
         Some(default_mask.clone()),
         Some("  \n"),
         /*clear_context_usage_label*/ None,
@@ -184,6 +171,7 @@ async fn plan_implementation_clear_context_requires_default_mode_and_plan() {
     );
 
     let params = plan_implementation::selection_view_params(
+        uuid::Uuid::nil(),
         Some(default_mask.clone()),
         Some("- Step\n"),
         /*clear_context_usage_label*/ None,
@@ -197,6 +185,7 @@ async fn plan_implementation_clear_context_requires_default_mode_and_plan() {
     );
 
     let params = plan_implementation::selection_view_params(
+        uuid::Uuid::nil(),
         Some(default_mask),
         Some("- Step\n"),
         Some("89% used"),
@@ -517,7 +506,7 @@ async fn open_plan_implementation_prompt_sets_pending_notification() {
     chat.local_settings.tui.notification_settings.notifications =
         Notifications::Custom(vec!["plan-mode-prompt".to_string()]);
 
-    chat.open_plan_implementation_prompt();
+    chat.open_plan_implementation_prompt(uuid::Uuid::nil());
 
     assert_matches!(
         chat.pending_notification,
@@ -543,7 +532,7 @@ async fn open_plan_reasoning_scope_prompt_sets_pending_notification() {
 async fn agent_turn_complete_does_not_override_pending_plan_mode_prompt_notification() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
 
-    chat.open_plan_implementation_prompt();
+    chat.open_plan_implementation_prompt(uuid::Uuid::nil());
     chat.notify(Notification::AgentTurnComplete {
         response: "done".to_string(),
     });
@@ -828,7 +817,7 @@ async fn plan_implementation_popup_skips_replayed_turn_complete() {
 }
 
 #[tokio::test]
-async fn plan_implementation_popup_shows_once_when_replay_precedes_live_turn_complete() {
+async fn plan_implementation_popup_waits_for_review_when_replay_precedes_live_turn_complete() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
     chat.set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
     let plan_mask = collaboration_modes::mask_for_kind(chat.model_catalog.as_ref(), ModeKind::Plan)
@@ -879,8 +868,8 @@ async fn plan_implementation_popup_shows_once_when_replay_precedes_live_turn_com
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert!(
-        popup.contains(PLAN_IMPLEMENTATION_TITLE),
-        "expected prompt for first live turn completion after replay, got {popup:?}"
+        !popup.contains(PLAN_IMPLEMENTATION_TITLE),
+        "expected replay to confer no approval on first live completion, got {popup:?}"
     );
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -955,7 +944,7 @@ async fn plan_implementation_popup_skips_without_proposed_plan() {
 }
 
 #[tokio::test]
-async fn plan_implementation_popup_shows_after_proposed_plan_output() {
+async fn plan_implementation_popup_waits_for_review_after_proposed_plan_output() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
     chat.set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
     let plan_mask = collaboration_modes::mask_for_kind(chat.model_catalog.as_ref(), ModeKind::Plan)
@@ -971,8 +960,8 @@ async fn plan_implementation_popup_shows_after_proposed_plan_output() {
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert!(
-        popup.contains(PLAN_IMPLEMENTATION_TITLE),
-        "expected plan popup after proposed plan output, got {popup:?}"
+        !popup.contains(PLAN_IMPLEMENTATION_TITLE),
+        "expected proposed output without independent review to remain hidden, got {popup:?}"
     );
 }
 
@@ -1020,7 +1009,7 @@ async fn plan_implementation_popup_skips_when_steer_follows_proposed_plan() {
 }
 
 #[tokio::test]
-async fn plan_implementation_popup_shows_after_new_plan_follows_steer() {
+async fn plan_implementation_popup_waits_for_review_after_new_plan_follows_steer() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
     chat.set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
     let plan_mask = collaboration_modes::mask_for_kind(chat.model_catalog.as_ref(), ModeKind::Plan)
@@ -1061,8 +1050,8 @@ async fn plan_implementation_popup_shows_after_new_plan_follows_steer() {
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert!(
-        popup.contains(PLAN_IMPLEMENTATION_TITLE),
-        "expected plan popup after a newer plan follows the steer, got {popup:?}"
+        !popup.contains(PLAN_IMPLEMENTATION_TITLE),
+        "expected unreviewed revision to remain hidden, got {popup:?}"
     );
 }
 
@@ -1769,4 +1758,620 @@ async fn plan_update_renders_history_cell() {
     assert!(blob.contains("Explore codebase"));
     assert!(blob.contains("Implement feature"));
     assert!(blob.contains("Write tests"));
+}
+
+const REVIEW_PAGE: &str = "page_5cbab22a8658819192553ec6b7dc0f5b";
+const REVISED_PLAN: &str = "# Revised plan\n\nRun the acceptance check.";
+
+fn begin_review_turn(chat: &mut ChatWidget, turn: &str, plan: &str) {
+    chat.turn_lifecycle.last_turn_id = Some(turn.to_owned());
+    chat.on_task_started();
+    chat.handle_thread_item(
+        ThreadItemPayload::Plan {
+            id: "plan-item".into(),
+            text: plan.into(),
+        },
+        turn.to_owned(),
+        ThreadItemRenderSource::Live,
+    );
+    handle_turn_completed(chat, turn, None);
+}
+
+fn next_native_review(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>) -> uuid::Uuid {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|event| match event {
+            AppEvent::PlanReview(plan_review_gate::Event::Start(id)) => Some(id),
+            _ => None,
+        })
+        .expect("expected the native review request")
+}
+
+fn review_card_shown(chat: &ChatWidget) -> bool {
+    render_bottom_popup(chat, 80).contains(PLAN_IMPLEMENTATION_TITLE)
+}
+
+async fn page_review_widget() -> (
+    ChatWidget,
+    tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    tokio::sync::mpsc::UnboundedReceiver<Op>,
+) {
+    let (mut chat, rx, ops) = make_chatwidget_manual(Some("gpt-5")).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.set_feature_enabled(Feature::CollaborationModes, true);
+    let mask = collaboration_modes::plan_mask(chat.model_catalog.as_ref()).unwrap();
+    chat.set_collaboration_mask(mask);
+    complete_user_message(
+        &mut chat,
+        "user",
+        &format!("Update https://chatgpt.com/space/{REVIEW_PAGE}"),
+    );
+    (chat, rx, ops)
+}
+
+#[tokio::test]
+async fn native_plan_card_holds_missing_stale_and_wrong_revision_and_revokes_on_page_change() {
+    use crate::plan_review::Receipt;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Check;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+
+    let (mut chat, mut rx, _ops) = page_review_widget().await;
+    let thread = chat.thread_id().unwrap();
+    let receipt = |plan| Receipt::for_test(thread, Some(REVIEW_PAGE.into()), Some(11), plan);
+    begin_review_turn(&mut chat, "first", "old proposal");
+    let old = next_native_review(&mut rx);
+    assert!(
+        matches!(chat.advance_plan_review(Event::Start(old)), Some(Work::Review { page: Some(id), .. }) if id == REVIEW_PAGE)
+    );
+    assert!(!review_card_shown(&chat), "missing verdict");
+    begin_review_turn(&mut chat, "second", REVISED_PLAN);
+    let second = next_native_review(&mut rx);
+    chat.advance_plan_review(Event::Start(second));
+    chat.advance_plan_review(Event::Reviewed(
+        old,
+        Ok(ReviewOutcome::Passed(receipt("old proposal"))),
+    ));
+    assert!(!review_card_shown(&chat), "stale response from old turn");
+    chat.advance_plan_review(Event::Reviewed(
+        second,
+        Ok(ReviewOutcome::Passed(receipt("invented text"))),
+    ));
+    assert!(!review_card_shown(&chat), "wrong proposal digest");
+    begin_review_turn(&mut chat, "third", REVISED_PLAN);
+    let third = next_native_review(&mut rx);
+    chat.advance_plan_review(Event::Start(third));
+    assert!(matches!(
+        chat.advance_plan_review(Event::Reviewed(
+            third,
+            Ok(ReviewOutcome::Passed(receipt(REVISED_PLAN)))
+        )),
+        Some(Work::Check {
+            kind: Check::Display,
+            ..
+        })
+    ));
+    assert!(!review_card_shown(&chat), "waiting on Page readback");
+    chat.advance_plan_review(Event::Checked(
+        third,
+        Check::Display,
+        Err("stale Page sequence".into()),
+    ));
+    assert!(
+        !review_card_shown(&chat),
+        "Page changed before presentation"
+    );
+    begin_review_turn(&mut chat, "fourth", REVISED_PLAN);
+    let id = next_native_review(&mut rx);
+    chat.advance_plan_review(Event::Start(id));
+    chat.advance_plan_review(Event::Reviewed(
+        id,
+        Ok(ReviewOutcome::Passed(receipt(REVISED_PLAN))),
+    ));
+    chat.advance_plan_review(Event::Checked(id, Check::Display, Ok(())));
+    assert!(
+        review_card_shown(&chat),
+        "independent pass and matching readback"
+    );
+    assert!(matches!(
+        chat.advance_plan_review(Event::Poll(id)),
+        Some(Work::Check {
+            kind: Check::Visible,
+            ..
+        })
+    ));
+    chat.advance_plan_review(Event::Checked(
+        id,
+        Check::Visible,
+        Err("Page changed".into()),
+    ));
+    assert!(!review_card_shown(&chat), "stale visible card withdrawn");
+}
+
+#[tokio::test]
+async fn native_plan_card_both_accept_actions_require_a_new_page_check() {
+    use crate::plan_review::Receipt;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Check;
+    use plan_review_gate::Choice;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+    for choice in [Choice::Current, Choice::Fresh] {
+        for stale in [true, false] {
+            let (mut chat, mut rx, mut ops) = page_review_widget().await;
+            begin_review_turn(&mut chat, "final", &format!("{REVISED_PLAN}\n"));
+            let id = next_native_review(&mut rx);
+            chat.advance_plan_review(Event::Start(id));
+            let receipt = Receipt::for_test(
+                chat.thread_id().unwrap(),
+                Some(REVIEW_PAGE.into()),
+                Some(9),
+                REVISED_PLAN,
+            );
+            chat.advance_plan_review(Event::Reviewed(id, Ok(ReviewOutcome::Passed(receipt))));
+            chat.advance_plan_review(Event::Checked(id, Check::Display, Ok(())));
+            assert!(review_card_shown(&chat));
+            if choice == Choice::Fresh {
+                chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+            }
+            chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+            let selected = std::iter::from_fn(|| rx.try_recv().ok())
+                .find_map(|e| match e {
+                    AppEvent::PlanReview(e @ Event::Select(_, _)) => Some(e),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                matches!(chat.advance_plan_review(selected), Some(Work::Check {kind:Check::Accept(ch), ..}) if ch == choice)
+            );
+            assert!(
+                ops.try_recv().is_err(),
+                "no work dispatched before revalidation"
+            );
+            let result = if stale {
+                Err("Page changed after opening".into())
+            } else {
+                Ok(())
+            };
+            let work = chat.advance_plan_review(Event::Checked(id, Check::Accept(choice), result));
+            if stale {
+                assert!(work.is_none() && ops.try_recv().is_err());
+                assert!(!review_card_shown(&chat));
+            } else if choice == Choice::Fresh {
+                assert!(matches!(work, Some(Work::ImplementFresh(plan)) if plan == REVISED_PLAN));
+            } else {
+                assert!(matches!(next_submit_op(&mut ops), Op::UserTurn { .. }));
+            }
+            assert!(
+                chat.advance_plan_review(Event::Checked(id, Check::Accept(choice), Ok(())))
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_plan_card_retains_prior_blocker_and_reviews_changed_proposal_once() {
+    use crate::plan_review::Finding;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+    let (mut chat, mut rx, mut ops) = page_review_widget().await;
+    begin_review_turn(&mut chat, "first", "incomplete");
+    let id = next_native_review(&mut rx);
+    chat.advance_plan_review(Event::Start(id));
+    let finding = Finding {
+        id: "P1-1".into(),
+        severity: "P1".into(),
+        description: "Add the actual acceptance check.".into(),
+    };
+    chat.advance_plan_review(Event::Reviewed(
+        id,
+        Ok(ReviewOutcome::Rejected(vec![finding.clone()])),
+    ));
+    assert!(!review_card_shown(&chat));
+    assert!(
+        matches!(next_submit_op(&mut ops), Op::UserTurn{items, ..} if matches!(&items[0],UserInput::Text{text,..} if text.contains("P1-1")))
+    );
+    begin_review_turn(&mut chat, "retry", "incomplete");
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .all(|e| !matches!(e, AppEvent::PlanReview(Event::Start(_))))
+    );
+    begin_review_turn(&mut chat, "revised", REVISED_PLAN);
+    let id = next_native_review(&mut rx);
+    assert!(
+        matches!(chat.advance_plan_review(Event::Start(id)), Some(Work::Review {text, prior, ..}) if text == REVISED_PLAN && prior == vec![finding])
+    );
+    assert!(!review_card_shown(&chat));
+}
+
+#[tokio::test]
+async fn native_plan_card_holds_ambiguous_or_unresolved_page_without_reviewer_fallback() {
+    use plan_review_gate::Event;
+    for request in [
+        "Revise the Plan Page",
+        "Revise https://chatgpt.com/space/page_invalid",
+        "Use page_5cbab22a8658819192553ec6b7dc0f5b and page_6cbab22a8658819192553ec6b7dc0f5b",
+    ] {
+        let (mut chat, mut rx, _ops) = make_chatwidget_manual(Some("gpt-5")).await;
+        chat.thread_id = Some(ThreadId::new());
+        chat.set_feature_enabled(Feature::CollaborationModes, true);
+        let mask = collaboration_modes::plan_mask(chat.model_catalog.as_ref()).unwrap();
+        chat.set_collaboration_mask(mask);
+        complete_user_message(&mut chat, "user", request);
+        begin_review_turn(&mut chat, "ambiguous", REVISED_PLAN);
+        assert!(!review_card_shown(&chat));
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .all(|e| !matches!(e, AppEvent::PlanReview(Event::Start(_))))
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_plan_card_reopens_with_prior_blockers_and_holds_damaged_history() {
+    use crate::plan_review::Finding;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+    let (mut origin, mut events, mut ops) = page_review_widget().await;
+    begin_review_turn(&mut origin, "rejected", "draft");
+    let id = next_native_review(&mut events);
+    origin.advance_plan_review(Event::Start(id));
+    let prior = Finding {
+        id: "P0-2".into(),
+        severity: "P0".into(),
+        description: "Recover after a crash".into(),
+    };
+    origin.advance_plan_review(Event::Reviewed(
+        id,
+        Ok(ReviewOutcome::Rejected(vec![prior.clone()])),
+    ));
+    let Op::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+        panic!("expected native correction")
+    };
+    let UserInput::Text { text, .. } = &items[0] else {
+        panic!("expected correction text")
+    };
+    for healthy in [false, true] {
+        let (mut resumed, mut events, _ops) = page_review_widget().await;
+        resumed.thread_id = origin.thread_id;
+        let text = if healthy {
+            text.clone()
+        } else {
+            text[..text.len() - 1].to_owned()
+        };
+        resumed.handle_thread_item(
+            ThreadItemPayload::UserMessage {
+                id: "correction".into(),
+                content: vec![UserInput::Text {
+                    text,
+                    text_elements: vec![],
+                }],
+                client_id: None,
+            },
+            "resume".into(),
+            ThreadItemRenderSource::Replay(ReplayKind::ResumeInitialMessages),
+        );
+        begin_review_turn(&mut resumed, "revised", REVISED_PLAN);
+        assert!(!review_card_shown(&resumed));
+        if healthy {
+            let id = next_native_review(&mut events);
+            assert!(
+                matches!(resumed.advance_plan_review(Event::Start(id)), Some(Work::Review { prior: recovered, .. }) if recovered == vec![prior.clone()])
+            );
+        } else {
+            assert!(
+                std::iter::from_fn(|| events.try_recv().ok())
+                    .all(|e| !matches!(e, AppEvent::PlanReview(Event::Start(_))))
+            );
+        }
+    }
+}
+
+fn page_read_item(id: &str, title: &str, server: &str) -> ThreadItemPayload {
+    serde_json::from_value(serde_json::json!({
+        "type": "mcpToolCall", "id": "call", "server": server, "tool": "chatgpt_space.read_page",
+        "status": "completed", "arguments": {"page_id":id}, "result": {
+            "content": [], "structuredContent":{"metadata":{"page_id":id, "namespace":"plans","title":title}}
+        }
+    })).unwrap()
+}
+
+#[tokio::test]
+async fn native_plan_card_only_binds_the_requested_title_from_the_pages_server() {
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+    let second = "page_6cbab22a8658819192553ec6b7dc0f5b";
+    for duplicate in [true, false] {
+        let (mut chat, mut events, mut ops) = make_chatwidget_manual(Some("gpt-5")).await;
+        chat.thread_id = Some(ThreadId::new());
+        chat.set_feature_enabled(Feature::CollaborationModes, true);
+        let mask = collaboration_modes::plan_mask(chat.model_catalog.as_ref()).unwrap();
+        chat.set_collaboration_mask(mask);
+        complete_user_message(
+            &mut chat,
+            "user",
+            "Update the Plan Page titled \"Owner's Memo\"",
+        );
+        chat.observe_plan_page_tool(
+            &page_read_item(second, "An unrelated Page", "codex_apps"),
+            "turn-1",
+        );
+        chat.observe_plan_page_tool(
+            &page_read_item(second, "Owner's Memo", "other_server"),
+            "turn-1",
+        );
+        chat.observe_plan_page_tool(&page_read_item(second, "Owner", "codex_apps"), "turn-1");
+        chat.observe_plan_page_tool(
+            &page_read_item(second, "Owner's Memo", "codex_apps"),
+            "wrong-turn",
+        );
+        begin_review_turn(&mut chat, "unresolved", REVISED_PLAN);
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .all(|e| !matches!(e, AppEvent::PlanReview(Event::Start(_))))
+        );
+        let Op::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+            panic!("expected Page recovery");
+        };
+        chat.handle_thread_item(
+            ThreadItemPayload::UserMessage {
+                id: "recovery-user".into(),
+                client_id: None,
+                content: items,
+            },
+            "recovery".into(),
+            ThreadItemRenderSource::Live,
+        );
+        chat.observe_plan_page_tool(
+            &page_read_item(REVIEW_PAGE, "Owner's Memo", "codex_apps"),
+            "recovery",
+        );
+        if duplicate {
+            chat.observe_plan_page_tool(
+                &page_read_item(second, "Owner's Memo", "codex_apps"),
+                "recovery",
+            );
+        }
+        begin_review_turn(&mut chat, "resolved", REVISED_PLAN);
+        if duplicate {
+            assert!(
+                std::iter::from_fn(|| events.try_recv().ok())
+                    .all(|e| !matches!(e, AppEvent::PlanReview(Event::Start(_))))
+            );
+        } else {
+            let id = next_native_review(&mut events);
+            assert!(
+                matches!(chat.advance_plan_review(Event::Start(id)), Some(Work::Review {page:Some(id), ..}) if id == REVIEW_PAGE)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_plan_card_requires_a_saved_page_and_recovers_once_without_releasing_inline() {
+    use crate::plan_review::Receipt;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+    for restricted in [true, false] {
+        let (mut chat, mut events, mut ops) = make_chatwidget_manual(Some("gpt-5")).await;
+        let thread = ThreadId::new();
+        chat.thread_id = Some(thread);
+        chat.set_feature_enabled(Feature::CollaborationModes, true);
+        let mask = collaboration_modes::plan_mask(chat.model_catalog.as_ref()).unwrap();
+        chat.set_collaboration_mask(mask);
+        let request = if restricted {
+            "Plan it locally, do not save externally"
+        } else {
+            "Plan the memory pilot"
+        };
+        complete_user_message(&mut chat, "owner", request);
+        begin_review_turn(&mut chat, "inline", REVISED_PLAN);
+        assert!(!review_card_shown(&chat));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .all(|e| !matches!(e, AppEvent::PlanReview(Event::Start(_))))
+        );
+        let inline = || Receipt::for_test(thread, None, None, REVISED_PLAN);
+        chat.advance_plan_review(Event::Reviewed(
+            uuid::Uuid::new_v4(),
+            Ok(ReviewOutcome::Passed(inline())),
+        ));
+        assert!(!review_card_shown(&chat));
+        if restricted {
+            assert!(ops.try_recv().is_err());
+        } else {
+            assert!(
+                matches!(next_submit_op(&mut ops), Op::UserTurn {items, ..} if matches!(&items[0],UserInput::Text{text,..} if text.contains("namespace=plans") && text.contains("idempotency key")))
+            );
+            begin_review_turn(&mut chat, "inline-again", REVISED_PLAN);
+            assert!(ops.try_recv().is_err(), "bounded recovery");
+            complete_user_message(&mut chat, "owner-page", &format!("Use {REVIEW_PAGE}"));
+            begin_review_turn(&mut chat, "saved", REVISED_PLAN);
+            let id = next_native_review(&mut events);
+            assert!(
+                matches!(chat.advance_plan_review(Event::Start(id)), Some(Work::Review {page:Some(p), ..}) if p == REVIEW_PAGE)
+            );
+            chat.advance_plan_review(Event::Reviewed(id, Ok(ReviewOutcome::Passed(inline()))));
+            assert!(
+                !review_card_shown(&chat),
+                "a standalone PASS cannot approve any saved Page"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_plan_card_serializes_click_with_an_outstanding_page_poll() {
+    use crate::plan_review::Receipt;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Check;
+    use plan_review_gate::Choice;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+
+    for choice in [Choice::Current, Choice::Fresh] {
+        for poll_is_stale in [true, false] {
+            let (mut chat, mut events, mut ops) = page_review_widget().await;
+            begin_review_turn(&mut chat, "turn", REVISED_PLAN);
+            let id = next_native_review(&mut events);
+            chat.advance_plan_review(Event::Start(id));
+            let receipt = Receipt::for_test(
+                chat.thread_id().unwrap(),
+                Some(REVIEW_PAGE.into()),
+                Some(12),
+                REVISED_PLAN,
+            );
+            chat.advance_plan_review(Event::Reviewed(id, Ok(ReviewOutcome::Passed(receipt))));
+            chat.advance_plan_review(Event::Checked(id, Check::Display, Ok(())));
+            assert!(matches!(
+                chat.advance_plan_review(Event::Poll(id)),
+                Some(Work::Check {
+                    kind: Check::Visible,
+                    ..
+                })
+            ));
+            assert!(
+                chat.advance_plan_review(Event::Select(id, choice))
+                    .is_none(),
+                "one Page read at a time"
+            );
+            assert!(
+                chat.advance_plan_review(Event::Checked(id, Check::Accept(choice), Ok(())))
+                    .is_none(),
+                "unsolicited success cannot act"
+            );
+            if poll_is_stale {
+                assert!(
+                    chat.advance_plan_review(Event::Checked(
+                        id,
+                        Check::Visible,
+                        Err("old Page".into())
+                    ))
+                    .is_none()
+                );
+                assert!(!review_card_shown(&chat));
+                assert!(
+                    chat.advance_plan_review(Event::Checked(id, Check::Accept(choice), Ok(())))
+                        .is_none()
+                );
+            } else {
+                assert!(
+                    matches!(chat.advance_plan_review(Event::Checked(id, Check::Visible, Ok(()))), Some(Work::Check {kind: Check::Accept(ch), ..}) if ch == choice)
+                );
+            }
+            assert!(ops.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_plan_card_rebinding_the_same_page_retains_prior_blockers() {
+    use crate::plan_review::Finding;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+    let (mut chat, mut events, _ops) = page_review_widget().await;
+    begin_review_turn(&mut chat, "original", "draft");
+    let id = next_native_review(&mut events);
+    chat.advance_plan_review(Event::Start(id));
+    let finding = Finding {
+        id: "P0-4".into(),
+        severity: "P0".into(),
+        description: "Protect existing data.".into(),
+    };
+    chat.advance_plan_review(Event::Reviewed(
+        id,
+        Ok(ReviewOutcome::Rejected(vec![finding.clone()])),
+    ));
+    complete_user_message(
+        &mut chat,
+        "redirect",
+        "Use the “Agent Memory Pilot” Plan Page",
+    );
+    chat.observe_plan_page_tool(
+        &page_read_item(REVIEW_PAGE, "Agent Memory Pilot", "codex_apps"),
+        "turn-1",
+    );
+    begin_review_turn(&mut chat, "returned", REVISED_PLAN);
+    let id = next_native_review(&mut events);
+    assert!(
+        matches!(chat.advance_plan_review(Event::Start(id)), Some(Work::Review {prior,page:Some(p),..}) if prior==vec![finding] && p==REVIEW_PAGE)
+    );
+}
+
+#[tokio::test]
+async fn native_plan_card_creation_requires_matching_request_title_and_turn() {
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+    for (title, turn, eligible) in [
+        ("Memory", "turn-1", false),
+        ("Agent Memory Pilot", "old-turn", false),
+        ("Agent Memory Pilot", "turn-1", true),
+    ] {
+        let (mut chat, mut events, _ops) = make_chatwidget_manual(Some("gpt-5")).await;
+        chat.thread_id = Some(ThreadId::new());
+        chat.set_feature_enabled(Feature::CollaborationModes, true);
+        let mask = collaboration_modes::plan_mask(chat.model_catalog.as_ref()).unwrap();
+        chat.set_collaboration_mask(mask);
+        complete_user_message(
+            &mut chat,
+            "owner",
+            "Create a Plan Page titled ‘Agent Memory Pilot’",
+        );
+        let mut item = page_read_item(REVIEW_PAGE, title, "codex_apps");
+        if let ThreadItemPayload::McpToolCall {
+            tool, arguments, ..
+        } = &mut item
+        {
+            *tool = "chatgpt_space.create_page".into();
+            *arguments = serde_json::json!({"title":title,"namespace":"plans","idempotency_key":"user-plan"});
+        }
+        chat.observe_plan_page_tool(&item, turn);
+        begin_review_turn(&mut chat, "completed", REVISED_PLAN);
+        if eligible {
+            let id = next_native_review(&mut events);
+            assert!(
+                matches!(chat.advance_plan_review(Event::Start(id)),Some(Work::Review {page:Some(p),..}) if p==REVIEW_PAGE)
+            );
+        } else {
+            assert!(
+                std::iter::from_fn(|| events.try_recv().ok())
+                    .all(|e| !matches!(e, AppEvent::PlanReview(Event::Start(_))))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_plan_card_holds_conflicting_designators_even_with_an_existing_binding() {
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+    let id = "page_6cbab22a8658819192553ec6b7dc0f5b";
+    let both = format!("Use the Plan Page titled “Beta”. Consult {id} as background.");
+    for (request, candidate, title, eligible) in [
+        ("Use the “Beta” or “Gamma” Plan Page", id, "Beta", false),
+        (both.as_str(), id, "Alpha", false),
+        (both.as_str(), REVIEW_PAGE, "Beta", false),
+        (both.as_str(), id, "Beta", true),
+    ] {
+        let (mut chat, mut events, _ops) = page_review_widget().await;
+        complete_user_message(&mut chat, "change", request);
+        chat.observe_plan_page_tool(&page_read_item(candidate, title, "codex_apps"), "turn-1");
+        begin_review_turn(&mut chat, "decision", REVISED_PLAN);
+        if eligible {
+            let token = next_native_review(&mut events);
+            assert!(
+                matches!(chat.advance_plan_review(Event::Start(token)),Some(Work::Review{page:Some(page), ..}) if page == id)
+            );
+        } else {
+            assert!(
+                std::iter::from_fn(|| events.try_recv().ok())
+                    .all(|e| !matches!(e, AppEvent::PlanReview(Event::Start(_))))
+            );
+        }
+    }
 }

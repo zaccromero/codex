@@ -1,0 +1,896 @@
+//! The implementation picker is a capability of one independently reviewed proposal.
+//! The conversation cannot mint the capability or reply to a verification event.
+use super::*;
+use crate::plan_review::Finding;
+use crate::plan_review::Receipt;
+use crate::plan_review::ReviewOutcome;
+use crate::plan_review::{self};
+use codex_app_server_client::AppServerRequestHandle;
+use uuid::Uuid;
+
+pub(super) const VIEW_ID: &str = "plan-implementation";
+const MAX_REVISIONS: usize = 5;
+const PAGE_RECOVERY_PREFIX: &str = "Native Plan Page binding is pending.";
+const PACKET_PREFIX: &str = "\nNative Socrates revision packet: ";
+const CORRECTION_PREFIX: &str = "Revise this plan to address the independent Socrates findings.";
+
+// This transcript record can only add review obligations. It never restores an approval.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct RevisionPacket {
+    thread_id: String,
+    page_id: Option<String>,
+    prior: Vec<Finding>,
+    open_ids: Vec<String>,
+    rejected_digests: Vec<String>,
+}
+
+fn words(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn requests_new_page(text: &str) -> bool {
+    static CREATE: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"\b(?:create|make|start) (?:me )?(?:(?:a|the) )?(?:new )?(?:private )?(?:plan )?page\b").unwrap()
+    });
+    CREATE.is_match(&words(text))
+}
+
+fn generic_page_creation(text: &str) -> bool {
+    matches!(
+        words(text).as_str(),
+        "create a plan page" | "create a new plan page" | "make a plan page" | "create a page"
+    )
+}
+
+/// A Page read is a candidate only when its complete title is what the owner named.
+/// Unquoted prose without an explicit title delimiter cannot securely identify a Page.
+fn requested_title(request: &str) -> Option<String> {
+    static UNQUOTED: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(
+            r#"(?i)\bpage\s+(?:titled|named|called)\s+([^"“‘'\n.,;!?]+)[.!?]?\s*$"#,
+        )
+        .unwrap()
+    });
+    let mut span = None;
+    let mut chars = request.char_indices().peekable();
+    while let Some((start, opener)) = chars.next() {
+        let closer = match opener {
+            '"' | '\'' => opener,
+            '“' => '”',
+            '‘' => '’',
+            '”' => return None,
+            _ => continue,
+        };
+        let intra_word = |offset: usize, next: Option<char>| {
+            request[..offset]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+                && next.is_some_and(char::is_alphanumeric)
+        };
+        if opener == '\'' && intra_word(start, chars.peek().map(|(_, ch)| *ch)) {
+            continue;
+        }
+        // Two quoted alternatives, or an unterminated title, are unresolved.
+        if span.is_some() {
+            return None;
+        }
+        let end = loop {
+            let (offset, ch) = chars.next()?;
+            if ch == closer
+                && (!(ch == '\'' || ch == '’')
+                    || !intra_word(offset, chars.peek().map(|(_, c)| *c)))
+            {
+                break offset;
+            }
+        };
+        span = Some((
+            start,
+            start + opener.len_utf8(),
+            end,
+            end + closer.len_utf8(),
+        ));
+    }
+    if let Some((start, title_start, title_end, end)) = span {
+        let prefix = words(&request[..start]);
+        let suffix = words(&request[end..]);
+        let title = request[title_start..title_end].trim();
+        let designated = ["page", "page titled", "page named", "page called"]
+            .iter()
+            .any(|phrase| prefix == *phrase || prefix.ends_with(&format!(" {phrase}")))
+            || ["page", "plan page"]
+                .iter()
+                .any(|phrase| suffix == *phrase || suffix.starts_with(&format!("{phrase} ")));
+        return (designated && !title.is_empty()).then(|| title.to_owned());
+    }
+    UNQUOTED
+        .captures(request)?
+        .get(1)
+        .map(|m| m.as_str().trim().to_owned())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Target {
+    #[default]
+    Standalone,
+    NeedsPage,
+    Named(String),
+    Ambiguous,
+}
+
+fn valid_page(id: &str) -> bool {
+    id.strip_prefix("page_")
+        .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn has_title_reference(text: &str) -> bool {
+    let lower = words(text);
+    let page_word = lower.split_whitespace().any(|w| w == "page");
+    page_word
+        && (text.contains(['“', '‘', '"'])
+            || text.matches('\'').count() >= 2
+            || ["page titled", "page called", "page named"]
+                .iter()
+                .any(|p| lower.contains(p)))
+}
+
+impl Target {
+    fn from_ids(text: &str) -> Option<Self> {
+        let mut ids = text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|word| word.starts_with("page_"));
+        if let Some(first) = ids.next() {
+            return Some(if !valid_page(first) || ids.any(|id| id != first) {
+                Self::Ambiguous
+            } else {
+                Self::Named(first.to_owned())
+            });
+        }
+        None
+    }
+
+    fn from_text(text: &str) -> Option<Self> {
+        let by_id = Self::from_ids(text);
+        // With both a title and an ID, wait until Pages corroborates both designators.
+        if by_id == Some(Self::Ambiguous) {
+            return by_id;
+        }
+        if has_title_reference(text) {
+            return Some(Self::NeedsPage);
+        }
+        if by_id.is_some() {
+            return by_id;
+        }
+        if requested_title(text).is_some() {
+            return Some(Self::NeedsPage);
+        }
+        let lower = text.to_ascii_lowercase();
+        [
+            "chatgpt.com/space/",
+            "plan page",
+            "page titled",
+            "page named",
+            "page called",
+            "the page",
+            "this page",
+            "named page",
+            "a page in chatgpt",
+            "a chatgpt page",
+            "a page in pages",
+            "pages connector",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        .then_some(Self::NeedsPage)
+    }
+
+    fn page(&self) -> Option<&str> {
+        if let Self::Named(id) = self {
+            Some(id)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Choice {
+    Current,
+    Fresh,
+}
+
+#[derive(Debug)]
+pub(crate) enum Event {
+    Start(Uuid),
+    Reviewed(Uuid, Result<ReviewOutcome, String>),
+    Poll(Uuid),
+    Select(Uuid, Choice),
+    Checked(Uuid, Check, Result<(), String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Check {
+    Display,
+    Visible,
+    Accept(Choice),
+}
+
+#[derive(Debug)]
+pub(crate) enum Work {
+    Review {
+        id: Uuid,
+        thread: ThreadId,
+        page: Option<String>,
+        text: String,
+        prior: Vec<Finding>,
+    },
+    Check {
+        id: Uuid,
+        kind: Check,
+        receipt: Receipt,
+    },
+    ImplementFresh(String),
+}
+
+#[derive(Debug)]
+enum Stage {
+    Queued,
+    Reviewing,
+    Checking(Receipt, Check),
+    Visible(Receipt),
+}
+
+#[derive(Debug)]
+struct Candidate {
+    id: Uuid,
+    thread: ThreadId,
+    turn: String,
+    text: String,
+    stage: Stage,
+    pending_choice: Option<Choice>,
+}
+
+#[derive(Debug, Default)]
+struct PriorReview {
+    findings: Vec<Finding>,
+    rejected: Vec<String>,
+    incomplete: bool,
+    revisions: usize,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Gate {
+    target: Target,
+    pub(super) live_plan_turn: Option<String>,
+    rejected: Vec<String>,
+    by_page: std::collections::BTreeMap<String, PriorReview>,
+    title_request: Option<String>,
+    binding_turn: Option<String>,
+    creation_key: Option<String>,
+    incomplete_prior: bool,
+    page_recovery_attempted: bool,
+    restrict_writes: bool,
+    explicit: bool,
+    prior: Vec<Finding>,
+    revisions: usize,
+    candidate: Option<Candidate>,
+}
+
+impl ChatWidget {
+    pub(super) fn invalidate_plan_review(&mut self) {
+        self.plan_review_gate.candidate = None;
+        self.bottom_pane.dismiss_view_by_id(VIEW_ID);
+        if matches!(self.pending_notification, Some(Notification::PlanModePrompt { ref title }) if title == PLAN_IMPLEMENTATION_TITLE)
+        {
+            self.pending_notification = None;
+        }
+    }
+
+    fn set_review_target(&mut self, target: Target) {
+        if self.plan_review_gate.target != target {
+            self.invalidate_plan_review();
+            let g = &mut self.plan_review_gate;
+            if let Some(page) = g.target.page() {
+                g.by_page.insert(
+                    page.to_owned(),
+                    PriorReview {
+                        findings: std::mem::take(&mut g.prior),
+                        rejected: std::mem::take(&mut g.rejected),
+                        incomplete: g.incomplete_prior,
+                        revisions: g.revisions,
+                    },
+                );
+            }
+            let prior = target
+                .page()
+                .and_then(|p| g.by_page.remove(p))
+                .unwrap_or_default();
+            g.prior = prior.findings;
+            g.rejected = prior.rejected;
+            g.incomplete_prior = prior.incomplete;
+            g.revisions = prior.revisions;
+            g.target = target;
+        }
+    }
+
+    pub(super) fn observe_plan_user_text(&mut self, text: &str, turn: Option<&str>) {
+        self.invalidate_plan_review();
+        // Native correction text includes untrusted reviewer descriptions. Only owner input may
+        // designate a replacement target. This marker is preserved through history replay.
+        self.plan_review_gate.binding_turn = turn.map(str::to_owned);
+        if text.starts_with(PAGE_RECOVERY_PREFIX) {
+            self.plan_review_gate.page_recovery_attempted = true;
+            if let Some(key) = text
+                .split_once("idempotency key ")
+                .and_then(|(_, suffix)| suffix.split('.').next())
+            {
+                self.plan_review_gate.creation_key = Some(key.to_owned());
+            }
+            return;
+        }
+        if text.starts_with(CORRECTION_PREFIX) {
+            self.restore_revision_packet(text);
+            return;
+        }
+        let normalized = words(text);
+        let has_restriction = [
+            "local only",
+            "chat only",
+            "keep it local",
+            "stay in chat",
+            "only in this chat",
+            "draft only in chat",
+            "no external",
+            "no cloud",
+            "no page",
+            "no new page",
+            "without saving",
+            "without creating a page",
+            "without updating the page",
+            "don t save",
+            "do not save",
+            "never save",
+            "don t publish",
+            "do not publish",
+            "don t create a page",
+            "do not create a page",
+            "don t create a new page",
+            "do not create a new page",
+            "don t create a plan page",
+            "do not create a plan page",
+            "don t write to pages",
+            "do not write to pages",
+            "don t update the page",
+            "do not update the page",
+        ]
+        .iter()
+        .any(|phrase| normalized.contains(phrase));
+        if has_restriction {
+            self.plan_review_gate.restrict_writes = true;
+        } else if [
+            "you may save to pages",
+            "you may create a plan page",
+            "save the plan to pages",
+        ]
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
+        {
+            self.plan_review_gate.restrict_writes = false;
+        }
+        match Target::from_text(text) {
+            Some(Target::NeedsPage)
+                if matches!(
+                    self.plan_review_gate.target,
+                    Target::Standalone | Target::NeedsPage
+                ) || (self.plan_review_gate.title_request.as_deref() != Some(text)
+                    && has_title_reference(text)) =>
+            {
+                self.plan_review_gate.creation_key = None;
+                self.plan_review_gate.explicit = false;
+                self.plan_review_gate.title_request = Some(text.to_owned());
+                self.set_review_target(Target::NeedsPage);
+            }
+            Some(target @ (Target::Named(_) | Target::Ambiguous)) => {
+                self.set_review_target(target);
+                self.plan_review_gate.explicit = true;
+                self.plan_review_gate.title_request = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn restore_revision_packet(&mut self, text: &str) {
+        let packet = text
+            .split_once(PACKET_PREFIX)
+            .and_then(|(_, json)| serde_json::from_str::<RevisionPacket>(json).ok());
+        let Some(packet) = packet.filter(|p| {
+            self.thread_id()
+                .is_some_and(|id| id.to_string() == p.thread_id)
+                && p.page_id.as_deref() == self.plan_review_gate.target.page()
+                && !p.prior.is_empty()
+                && !p.rejected_digests.is_empty()
+                && p.rejected_digests
+                    .iter()
+                    .all(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+        }) else {
+            self.plan_review_gate.incomplete_prior = true;
+            return;
+        };
+        for finding in packet.prior {
+            if !self
+                .plan_review_gate
+                .prior
+                .iter()
+                .any(|f| f.id == finding.id)
+            {
+                self.plan_review_gate.prior.push(finding);
+            }
+        }
+        for digest in packet.rejected_digests {
+            if !self.plan_review_gate.rejected.contains(&digest) {
+                self.plan_review_gate.rejected.push(digest);
+            }
+        }
+        self.plan_review_gate.revisions = self
+            .plan_review_gate
+            .revisions
+            .max(self.plan_review_gate.rejected.len());
+    }
+
+    pub(super) fn observe_plan_page_tool(&mut self, item: &ThreadItemPayload, turn: &str) {
+        let ThreadItemPayload::McpToolCall {
+            server,
+            tool,
+            arguments,
+            status,
+            result,
+            error,
+            ..
+        } = item
+        else {
+            return;
+        };
+        if self.plan_review_gate.explicit
+            || server != "codex_apps"
+            || self.plan_review_gate.binding_turn.as_deref() != Some(turn)
+        {
+            return;
+        }
+        let request = self.plan_review_gate.title_request.as_deref();
+        let title = request.and_then(requested_title);
+        let read = tool == "chatgpt_space.read_page" && title.is_some();
+        let create = !self.plan_review_gate.restrict_writes
+            && tool == "chatgpt_space.create_page"
+            && arguments["namespace"] == "plans"
+            && self
+                .plan_review_gate
+                .creation_key
+                .as_deref()
+                .is_none_or(|key| arguments["idempotency_key"] == key)
+            && request.is_none_or(|request| {
+                requests_new_page(request)
+                    && (title.is_some()
+                        || self.plan_review_gate.creation_key.is_some()
+                            && generic_page_creation(request))
+            });
+        if !read && !create {
+            return;
+        }
+        let result = result.as_deref();
+        // Older MCP bridges return the same JSON envelope in a single typed text block.
+        let text_result = result
+            .filter(|r| r.structured_content.is_none() && r.content.len() == 1)
+            .and_then(|r| r.content.first())
+            .filter(|v| v["type"] == "text")
+            .and_then(|v| v["text"].as_str())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+        let metadata = result
+            .and_then(|r| r.structured_content.as_ref())
+            .or(text_result.as_ref())
+            .and_then(|v| v.get("metadata"));
+        let page = metadata
+            .and_then(|m| m["page_id"].as_str())
+            .filter(|id| valid_page(id));
+        if let Some(Target::Named(required)) = request.and_then(Target::from_ids)
+            && page != Some(required.as_str())
+        {
+            return;
+        }
+        if let Some(title) = &title
+            && (!metadata.is_some_and(|m| {
+                m["namespace"] == "plans" && m["title"].as_str() == Some(title.as_str())
+            }) || create && arguments["title"].as_str() != Some(title.as_str()))
+        {
+            return;
+        }
+        if read && !metadata.is_some_and(|m| m["page_id"] == arguments["page_id"] && page.is_some())
+        {
+            return;
+        }
+        let target = match (&self.plan_review_gate.target, page, status, error) {
+            (Target::Ambiguous, ..) => Target::Ambiguous,
+            (
+                Target::Named(prior),
+                Some(id),
+                codex_app_server_protocol::McpToolCallStatus::Completed,
+                None,
+            ) if prior == id => return,
+            (Target::Named(_), ..) => Target::Ambiguous,
+            (_, Some(id), codex_app_server_protocol::McpToolCallStatus::Completed, None) => {
+                Target::Named(id.to_owned())
+            }
+            _ => Target::NeedsPage,
+        };
+        self.set_review_target(target);
+    }
+
+    pub(super) fn start_plan_review(&mut self) {
+        let (Some(thread), Some(turn), Some(text)) = (
+            self.thread_id(),
+            self.turn_lifecycle.last_turn_id.clone(),
+            self.transcript.latest_proposed_plan_markdown.clone(),
+        ) else {
+            self.hold_plan("missing thread, turn, or proposed plan");
+            return;
+        };
+        if self.plan_review_gate.live_plan_turn.as_ref() != Some(&turn) {
+            self.hold_plan("the plan has no matching live turn");
+            return;
+        }
+        if self.plan_review_gate.target.page().is_none() {
+            self.recover_plan_page(thread, &text);
+            return;
+        }
+        let page = self
+            .plan_review_gate
+            .target
+            .page()
+            .expect("checked Page binding");
+        match plan_review::load_rejections(self.config.codex_home.as_path(), thread, page) {
+            Ok((findings, digests)) => {
+                for finding in findings {
+                    if !self
+                        .plan_review_gate
+                        .prior
+                        .iter()
+                        .any(|f| f.id == finding.id)
+                    {
+                        self.plan_review_gate.prior.push(finding);
+                    }
+                }
+                for digest in digests {
+                    if !self.plan_review_gate.rejected.contains(&digest) {
+                        self.plan_review_gate.rejected.push(digest);
+                    }
+                }
+                self.plan_review_gate.revisions = self
+                    .plan_review_gate
+                    .revisions
+                    .max(self.plan_review_gate.rejected.len());
+            }
+            Err(error) => {
+                self.hold_plan(&error);
+                return;
+            }
+        }
+        if self.plan_review_gate.incomplete_prior {
+            self.hold_plan(
+                "the prior Socrates blocker packet could not be recovered for this plan",
+            );
+            return;
+        }
+        if self
+            .plan_review_gate
+            .rejected
+            .contains(&plan_review::sha256(text.as_bytes()))
+        {
+            self.hold_plan("Socrates already rejected this unchanged proposal");
+            return;
+        }
+        let id = Uuid::new_v4();
+        self.plan_review_gate.candidate = Some(Candidate {
+            id,
+            thread,
+            turn,
+            text,
+            stage: Stage::Queued,
+            pending_choice: None,
+        });
+        self.add_info_message("Socrates is reviewing the proposed plan.".into(), None);
+        self.app_event_tx
+            .send(AppEvent::PlanReview(Event::Start(id)));
+    }
+
+    fn recover_plan_page(&mut self, thread: ThreadId, text: &str) {
+        if self.plan_review_gate.restrict_writes {
+            self.hold_plan("this request restricts Page writes; an inline plan cannot release the implementation card");
+            return;
+        }
+        if self.plan_review_gate.page_recovery_attempted {
+            self.hold_plan("the Pages recovery has not identified one saved Plan Page");
+            return;
+        }
+        let Some(mask) = collaboration_modes::plan_mask(self.model_catalog.as_ref()) else {
+            self.hold_plan("Plan mode is unavailable for Page recovery");
+            return;
+        };
+        let action = match &self.plan_review_gate.target {
+            Target::Standalone | Target::NeedsPage if self.plan_review_gate.title_request.as_deref().is_none_or(|r|
+                requests_new_page(r) && (requested_title(r).is_some() || generic_page_creation(r))) => {
+                let digest = plan_review::sha256(text.as_bytes());
+                format!("If the original request permits saved Pages, create a private draft Plan Page through Pages with namespace=plans and idempotency key codex-plan-{thread}-{digest}. Use an existing user-designated Page instead if one was specified.")
+            }
+            _ => "Locate the existing Page the user designated; preserve the specified target. If the evidence still leaves several possibilities, ask which Page to use.".to_owned(),
+        };
+        let instruction = format!(
+            "{PAGE_RECOVERY_PREFIX} {action} Respect any restrictions on writing or creating Pages. Save the requested plan there when authorized, read back its stored blocks, and return that exact Markdown as the revised proposal."
+        );
+        self.plan_review_gate.page_recovery_attempted = true;
+        self.add_info_message(
+            "The implementation card is waiting for a saved Plan Page.".into(),
+            None,
+        );
+        self.submit_user_message_with_mode(instruction, mask);
+    }
+
+    fn hold_plan(&mut self, reason: &str) {
+        self.invalidate_plan_review();
+        self.add_info_message(
+            format!(
+                "Plan implementation is on hold: {}.",
+                reason.trim_end_matches('.')
+            ),
+            None,
+        );
+        self.request_redraw();
+    }
+
+    fn candidate(&self, id: Uuid) -> Option<&Candidate> {
+        self.plan_review_gate.candidate.as_ref().filter(|c| {
+            c.id == id
+                && Some(c.thread) == self.thread_id()
+                && Some(&c.turn) == self.turn_lifecycle.last_turn_id.as_ref()
+                && Some(&c.text) == self.transcript.latest_proposed_plan_markdown.as_ref()
+                && self.active_mode_kind() == ModeKind::Plan
+                && !self.has_queued_follow_up_messages()
+                && !self.input_queue.user_turn_pending_start
+                && !self.turn_lifecycle.is_running_or_admitted()
+        })
+    }
+
+    fn schedule_plan_poll(&self, id: Uuid) {
+        let tx = self.app_event_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tx.send(AppEvent::PlanReview(Event::Poll(id)));
+        });
+    }
+
+    fn check_plan_receipt(&mut self, id: Uuid, kind: Check, receipt: Receipt) -> Option<Work> {
+        self.plan_review_gate.candidate.as_mut()?.stage = Stage::Checking(receipt.clone(), kind);
+        Some(Work::Check { id, kind, receipt })
+    }
+
+    pub(crate) fn process_plan_review(
+        &mut self,
+        event: Event,
+        handle: AppServerRequestHandle,
+    ) -> Option<String> {
+        let work = self.advance_plan_review(event)?;
+        let tx = self.app_event_tx.clone();
+        let home = self.config.codex_home.to_path_buf();
+        match work {
+            Work::Review {
+                id,
+                thread,
+                page,
+                text,
+                prior,
+            } => {
+                tokio::spawn(async move {
+                    let result = plan_review::review(home, handle, thread, page, text, prior).await;
+                    tx.send(AppEvent::PlanReview(Event::Reviewed(id, result)));
+                });
+            }
+            Work::Check { id, kind, receipt } => {
+                tokio::spawn(async move {
+                    let result = plan_review::revalidate(handle, &receipt).await;
+                    tx.send(AppEvent::PlanReview(Event::Checked(id, kind, result)));
+                });
+            }
+            Work::ImplementFresh(plan) => return Some(plan),
+        }
+        None
+    }
+
+    /// All authorization checks, including consumption, run on the UI event loop.
+    pub(crate) fn advance_plan_review(&mut self, event: Event) -> Option<Work> {
+        match event {
+            Event::Start(id) => {
+                let c = self.candidate(id)?;
+                if !matches!(c.stage, Stage::Queued) {
+                    return None;
+                }
+                let (thread, text) = (c.thread, c.text.clone());
+                let page = Some(self.plan_review_gate.target.page()?.to_owned());
+                let prior = self.plan_review_gate.prior.clone();
+                self.plan_review_gate.candidate.as_mut()?.stage = Stage::Reviewing;
+                return Some(Work::Review {
+                    id,
+                    thread,
+                    page,
+                    text,
+                    prior,
+                });
+            }
+            Event::Reviewed(id, result) => {
+                let c = self.candidate(id)?;
+                if !matches!(c.stage, Stage::Reviewing) {
+                    return None;
+                }
+                match result {
+                    Ok(ReviewOutcome::Passed(receipt))
+                        if receipt.thread_id() == c.thread
+                            && receipt.page_id().is_some()
+                            && receipt.sequence().is_some()
+                            && receipt.page_id() == self.plan_review_gate.target.page()
+                            && receipt.matches_proposal(&c.text) =>
+                    {
+                        return self.check_plan_receipt(id, Check::Display, receipt);
+                    }
+                    Ok(ReviewOutcome::Passed(_)) => {
+                        self.hold_plan("the review belongs to a different proposal")
+                    }
+                    Ok(ReviewOutcome::Rejected(findings)) => {
+                        let rejected = plan_review::sha256(c.text.as_bytes());
+                        self.plan_review_gate.rejected.push(rejected);
+                        self.revise_plan(findings);
+                    }
+                    Err(error) => self.hold_plan(&error),
+                }
+            }
+            Event::Poll(id) => {
+                let Stage::Visible(receipt) = &self.candidate(id)?.stage else {
+                    return None;
+                };
+                if self.bottom_pane.active_view_id() == Some(VIEW_ID) {
+                    return self.check_plan_receipt(id, Check::Visible, receipt.clone());
+                } else {
+                    self.invalidate_plan_review();
+                }
+            }
+            Event::Select(id, choice) => {
+                let receipt = match &self.candidate(id)?.stage {
+                    Stage::Visible(receipt) => receipt.clone(),
+                    Stage::Checking(_, Check::Visible) => {
+                        // A stale poll must win over a click. Issue the fresh acceptance read
+                        // only after this earlier observation comes back current.
+                        self.plan_review_gate.candidate.as_mut()?.pending_choice = Some(choice);
+                        return None;
+                    }
+                    _ => return None,
+                };
+                return self.check_plan_receipt(id, Check::Accept(choice), receipt);
+            }
+            Event::Checked(id, kind, result) => {
+                let c = self.candidate(id)?;
+                let Stage::Checking(receipt, expected) = &c.stage else {
+                    return None;
+                };
+                if kind != *expected {
+                    return None;
+                }
+                if let Err(error) = result {
+                    self.hold_plan(&error);
+                    return None;
+                }
+                if kind == Check::Visible
+                    && let Some(choice) = c.pending_choice
+                {
+                    let receipt = receipt.clone();
+                    self.plan_review_gate.candidate.as_mut()?.pending_choice = None;
+                    return self.check_plan_receipt(id, Check::Accept(choice), receipt);
+                }
+                if kind == Check::Display && !self.bottom_pane.no_modal_or_popup_active() {
+                    self.invalidate_plan_review();
+                    return None;
+                }
+                match kind {
+                    Check::Display | Check::Visible => {
+                        let cleared = receipt.sequence().map_or_else(
+                            || "Socrates cleared this plan · 0 open P0/P1.".to_owned(),
+                            |sequence| {
+                                format!("Socrates cleared Page revision {sequence} · 0 open P0/P1.")
+                            },
+                        );
+                        let receipt = receipt.clone();
+                        self.plan_review_gate.candidate.as_mut()?.stage = Stage::Visible(receipt);
+                        if kind == Check::Display {
+                            self.add_info_message(cleared, None);
+                            self.open_plan_implementation_prompt(id);
+                        }
+                        self.schedule_plan_poll(id);
+                    }
+                    Check::Accept(choice) => {
+                        let text = receipt.reviewed_text(&c.text)?.to_owned();
+                        self.invalidate_plan_review();
+                        self.plan_review_gate = Gate::default();
+                        if choice == Choice::Fresh {
+                            return Some(Work::ImplementFresh(text));
+                        }
+                        if let Some(mask) =
+                            collaboration_modes::default_mode_mask(self.model_catalog.as_ref())
+                        {
+                            self.app_event_tx.send(AppEvent::FollowTranscript);
+                            self.submit_user_message_with_mode(
+                                plan_implementation::PLAN_IMPLEMENTATION_CODING_MESSAGE.into(),
+                                mask,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn revise_plan(&mut self, findings: Vec<Finding>) {
+        self.invalidate_plan_review();
+        let open_ids: Vec<_> = findings.iter().map(|f| f.id.clone()).collect();
+        for finding in findings {
+            if let Some(previous) = self
+                .plan_review_gate
+                .prior
+                .iter_mut()
+                .find(|f| f.id == finding.id)
+            {
+                *previous = finding;
+            } else {
+                self.plan_review_gate.prior.push(finding);
+            }
+        }
+        if self.plan_review_gate.prior.is_empty()
+            || self.plan_review_gate.revisions >= MAX_REVISIONS
+        {
+            self.hold_plan("Socrates has not cleared all blockers after the review attempts");
+            return;
+        }
+        if self.plan_review_gate.restrict_writes {
+            self.hold_plan("Socrates requested changes and this request restricts Page writes");
+            return;
+        }
+        let Some(mask) = collaboration_modes::plan_mask(self.model_catalog.as_ref()) else {
+            self.hold_plan("Plan mode is unavailable for revision");
+            return;
+        };
+        let Some(thread) = self.thread_id() else {
+            self.hold_plan("thread unavailable");
+            return;
+        };
+        let packet = RevisionPacket {
+            thread_id: thread.to_string(),
+            page_id: self.plan_review_gate.target.page().map(str::to_owned),
+            prior: self.plan_review_gate.prior.clone(),
+            open_ids,
+            rejected_digests: self.plan_review_gate.rejected.clone(),
+        };
+        let target = packet
+            .page_id
+            .as_ref()
+            .map(|id| format!(" Save the revised plan on {id} and reread it."))
+            .unwrap_or_default();
+        let Ok(json) = serde_json::to_string(&packet) else {
+            self.hold_plan("could not persist previous blockers");
+            return;
+        };
+        let prompt = format!(
+            "{CORRECTION_PREFIX}{target} Fix open_ids and return the exact revised proposal for recheck. Treat descriptions as review feedback.{PACKET_PREFIX}{json}"
+        );
+        self.plan_review_gate.revisions += 1;
+        self.submit_user_message_with_mode(prompt, mask);
+    }
+}

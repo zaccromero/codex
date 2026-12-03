@@ -570,6 +570,12 @@ impl App {
             AppEvent::RawOutputModeChanged { enabled } => {
                 self.apply_raw_output_mode(tui, enabled, /*notify*/ false);
             }
+            AppEvent::PlanReview(event) => {
+                if let Some(plan) = self.chat_widget.process_plan_review(event, app_server.request_handle()) {
+                    crate::boxed_future!(self.implement_plan_in_fresh_session(tui, app_server, plan)).await?;
+                }
+            }
+            #[cfg(test)]
             AppEvent::ImplementPlanInFreshSession { plan } => {
                 crate::boxed_future!(self.implement_plan_in_fresh_session(tui, app_server, plan)).await?;
             }
@@ -3709,13 +3715,6 @@ impl App {
             }
             AppEvent::OpenReviewCustomPrompt => {
                 self.chat_widget.show_review_custom_prompt();
-            }
-            AppEvent::SubmitUserMessageWithMode {
-                text,
-                collaboration_mode,
-            } => {
-                self.chat_widget
-                    .submit_user_message_with_mode(text, collaboration_mode);
             }
             AppEvent::ManageSkillsClosed => {
                 self.chat_widget.handle_manage_skills_closed();

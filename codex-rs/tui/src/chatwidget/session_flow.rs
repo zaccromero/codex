@@ -132,6 +132,10 @@ impl ChatWidget {
         }
         let has_turn_history =
             previous_thread_id == self.thread_id && self.turn_lifecycle.has_turn_history;
+        self.invalidate_plan_review();
+        if previous_thread_id != self.thread_id {
+            self.plan_review_gate = Default::default();
+        }
         self.turn_lifecycle.reset_thread();
         self.turn_lifecycle.has_turn_history = has_turn_history;
         self.safety_recourse = None;
@@ -366,6 +370,8 @@ impl ChatWidget {
         self.on_task_complete(
             /*last_agent_message*/ None, /*completion*/ None, /*from_replay*/ true,
         );
+        self.invalidate_plan_review();
+        self.plan_review_gate = Default::default();
         self.turn_lifecycle.reset_thread();
         self.review = Default::default();
         self.transcript.take_active_cell();
@@ -382,6 +388,13 @@ impl ChatWidget {
                 if replaying_delegation && realtime::is_private_realtime_agent_item(item) {
                     continue;
                 }
+                if let ThreadItemPayload::UserMessage { content, .. } = item {
+                    self.observe_plan_user_text(
+                        &Self::user_message_display_from_inputs(content).message,
+                        Some(&turn.id),
+                    );
+                }
+                self.observe_plan_page_tool(item, &turn.id);
                 let (markdown, source) = match item {
                     ThreadItemPayload::AgentMessage { text, .. } => (
                         parse_assistant_markdown(text, self.config.cwd.as_path()).visible_markdown,

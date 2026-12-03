@@ -325,6 +325,7 @@ use self::plugins::PluginInstallAuthFlowState;
 use self::plugins::PluginListFetchState;
 use self::plugins::PluginsCacheState;
 mod plan_implementation;
+pub(crate) mod plan_review_gate;
 use self::plan_implementation::PLAN_IMPLEMENTATION_TITLE;
 mod model_command;
 mod model_popup_state;
@@ -638,6 +639,7 @@ pub(crate) struct ChatWidget {
     last_unified_wait: Option<UnifiedExecWaitState>,
     unified_exec_wait_streak: Option<UnifiedExecWaitStreak>,
     turn_lifecycle: TurnLifecycleState,
+    plan_review_gate: plan_review_gate::Gate,
     safety_recourse: Option<safety_recourse::PendingRecourse>,
     realtime_conversation: RealtimeConversationUiState,
     realtime_conversation_available_for_thread: bool,
@@ -1371,6 +1373,7 @@ impl ChatWidget {
             return;
         }
         let display = Self::user_message_display_from_inputs(items);
+        self.observe_plan_user_text(&display.message, Some(turn_id));
         if from_replay {
             if self.review.is_review_mode {
                 return;
