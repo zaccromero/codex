@@ -351,8 +351,8 @@ fn pointer_event(kind: MouseEventKind, column: u16, row: u16) -> TuiEvent {
 
 #[tokio::test]
 async fn plan_menu_allows_transcript_wheel_scrolling_and_keeps_keyboard_ownership() -> Result<()> {
-    for close in [KeyCode::Esc, KeyCode::Enter] {
-        let (mut app, mut events, _operations) = make_test_app_with_channels().await;
+    for choice in [None, Some(Choice::Current), Some(Choice::Fresh)] {
+        let (mut app, mut events, mut operations) = make_test_app_with_channels().await;
         let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
         tui.set_owned_screen(/*owned*/ true)?;
@@ -390,7 +390,7 @@ async fn plan_menu_allows_transcript_wheel_scrolling_and_keeps_keyboard_ownershi
             }
         }
         let scrolled = screen(&tui);
-        if close == KeyCode::Esc {
+        if choice.is_none() {
             let clock = regex_lite::Regex::new(r"(?m)^  Worked for [^\n]+$")?;
             let scrolled =
                 clock.replace_all(&scrolled, "  Worked for [duration] • [completion time]");
@@ -413,22 +413,85 @@ async fn plan_menu_allows_transcript_wheel_scrolling_and_keeps_keyboard_ownershi
             );
         }
         while events.try_recv().is_ok() {}
+        if choice == Some(Choice::Fresh) {
+            app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Down.into()))
+                .await?;
+        }
+        let close = if choice.is_some() {
+            KeyCode::Enter
+        } else {
+            KeyCode::Esc
+        };
         app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(close.into()))
             .await?;
-        assert!(!app.chat_widget.has_active_modal());
         assert!(!app.transcript_view.is_following());
-        let selections = std::iter::from_fn(|| events.try_recv().ok())
+        let mut submissions = || {
+            std::iter::from_fn(|| operations.try_recv().ok())
+                .filter(|op| matches!(op, Op::UserTurn { .. }))
+                .count()
+        };
+        assert_eq!(submissions(), 0);
+        let selections: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
             .filter_map(|event| match event {
-                AppEvent::PlanReview(Event::Select(_, choice)) => Some(choice),
+                AppEvent::PlanReview(Event::Select(id, choice)) => Some((id, choice)),
+                AppEvent::ImplementPlanInFreshSession { .. }
+                | AppEvent::SubmitUserMessageWithMode { .. } => {
+                    panic!("reviewed picker issued an unchecked implementation request")
+                }
                 _ => None,
             })
-            .collect::<Vec<_>>();
-        let expected = if close == KeyCode::Enter {
-            vec![Choice::Current]
+            .collect();
+        if let Some(expected) = choice {
+            let [(id, selected)] = selections.as_slice() else {
+                panic!("expected exactly one native selection");
+            };
+            assert_eq!(*selected, expected);
+            assert!(
+                app.chat_widget.has_active_modal(),
+                "Enter must leave the view for Select to consume"
+            );
+            let check = Check::Accept(expected);
+            assert!(matches!(
+                app.chat_widget.advance_plan_review(Event::Select(*id, *selected)),
+                Some(Work::Check { id: current, kind, .. }) if current == *id && kind == check
+            ));
+            assert!(
+                !app.chat_widget.has_active_modal(),
+                "Select consumes the native picker"
+            );
+            assert_eq!(
+                submissions(),
+                0,
+                "selection must wait for the Page readback"
+            );
+            let work = app
+                .chat_widget
+                .advance_plan_review(Event::Checked(*id, check, Ok(())));
+            match expected {
+                Choice::Current => {
+                    assert!(work.is_none());
+                    assert_eq!(submissions(), 1);
+                }
+                Choice::Fresh => {
+                    let Some(Work::ImplementFresh(plan)) = work else {
+                        panic!("expected a reviewed fresh-session plan");
+                    };
+                    assert_eq!(
+                        plan,
+                        (1..=40)
+                            .map(|row| format!("- Plan step {row:02}\n"))
+                            .collect::<String>()
+                    );
+                    assert_eq!(submissions(), 0);
+                }
+            }
         } else {
-            Vec::new()
-        };
-        assert_eq!(selections, expected);
+            assert!(selections.is_empty());
+            assert!(
+                !app.chat_widget.has_active_modal(),
+                "Escape must dismiss the picker immediately"
+            );
+        }
         tui.set_owned_screen(/*owned*/ false)?;
         server.shutdown().await?;
     }
