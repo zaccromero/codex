@@ -33,9 +33,8 @@ fn words(text: &str) -> String {
         .join(" ")
 }
 
-/// A restriction on a provider, a transfer, or the destination holds outbound review.
-/// Evaluate clauses independently so an instruction not to create a Page does not
-/// revoke permission to review an existing one in the next sentence.
+/// A restriction applies to its own action. In “review without creating a Page”
+/// the object of “without” is Page creation, not the earlier review.
 fn restricts_external_review(text: &str) -> bool {
     text.split(['.', '!', '?', ';', ',', '\n']).any(|sentence| {
         words(sentence)
@@ -45,10 +44,48 @@ fn restricts_external_review(text: &str) -> bool {
 }
 
 fn restricts_external_clause(clause: &str) -> bool {
+    // Require a handling instruction or a classification of this material. An
+    // adjective in the feature being planned (e.g. “an offline editor”) is not consent.
+    static HANDLING: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
+        || {
+            let material = r"(?:(?:(?:this|that|my|our|the) (?:[a-z]+ ){0,2})?(?:plan|proposal|page|draft|content|material|document|information|conversation|chat|details|work)|it|this|that|everything)";
+            let private = r"(?:(?:strictly |entirely |completely )?(?:private|privately|confidential|confidentially|internal|restricted|secret|offline|local|in house|in chat|in this chat|on this device|between us|in confidence|with confidentiality|to yourself|to ourselves)|for (?:my|our|your) eyes only)";
+            let direction = format!(
+                r"\b(?:keep|treat|handle|classify|mark|regard|leave|consider) (?:all of )?{material} (?:as )?{private}\b"
+            );
+            let classification = format!(
+                r"\b{material} (?:is |must (?:be |remain |stay |be kept )|should (?:be |remain |stay )|stays |remains ){private}\b"
+            );
+            let privacy = r"\b(?:respect|preserve|maintain|ensure|honor|honour|protect) (?:the |its |my |our |this plan s )?(?:privacy|confidentiality)\b";
+            regex_lite::Regex::new(&format!("{direction}|{classification}|{privacy}")).ok()
+        },
+    );
+    if HANDLING
+        .as_ref()
+        .is_none_or(|pattern| pattern.is_match(clause))
+        || matches!(
+            clause,
+            "offline" | "private" | "confidential" | "between us" | "do not distribute"
+        )
+        || [
+            "for internal use only",
+            "eyes only",
+            "stay in chat",
+            "only in this chat",
+            "on device only",
+            "local only",
+            "chat only",
+        ]
+        .iter()
+        .any(|scope| clause == *scope || clause.ends_with(&format!(" {scope}")))
+    {
+        return true;
+    }
+
     let tokens: Vec<_> = clause.split_whitespace().collect();
-    let denies = tokens.iter().any(|word| {
-        matches!(
-            *word,
+    for (index, word) in tokens.iter().copied().enumerate() {
+        let denies = matches!(
+            word,
             "no" | "not"
                 | "never"
                 | "without"
@@ -58,58 +95,148 @@ fn restricts_external_clause(clause: &str) -> bool {
                 | "disable"
                 | "forbid"
                 | "prevent"
-        )
-    }) || clause.contains("don t")
-        || clause.contains("can t");
-    let outbound = tokens.iter().any(|word| {
+                | "refrain"
+                | "refuse"
+                | "decline"
+                | "prohibit"
+                | "disallow"
+                | "deny"
+                | "withhold"
+                | "withdraw"
+                | "revoke"
+                | "exclude"
+                | "block"
+                | "ban"
+                | "veto"
+                | "reject"
+                | "oppose"
+                | "suspend"
+                | "halt"
+        ) || (word == "object" && tokens.get(index + 1) == Some(&"to"))
+            || (word == "opt" && tokens.get(index + 1) == Some(&"out"))
+            || (word == "t"
+                && index > 0
+                && matches!(
+                    tokens[index - 1],
+                    "don" | "can" | "won" | "isn" | "shouldn" | "mustn"
+                ));
+        let before = &tokens[..index];
+        if denies {
+            let after = &tokens[index + 1..];
+            if external_review_action(after)
+                || matches!(after, ["page" | "pages" | "cloud" | "online" | "remote"])
+                || after.starts_with(&["use", "pages"])
+                || after.starts_with(&["access", "pages"])
+                || ((after
+                    .iter()
+                    .any(|s| matches!(*s, "permitted" | "allowed" | "authorized"))
+                    || matches!(
+                        after,
+                        [
+                            "be",
+                            "used"
+                                | "consulted"
+                                | "contacted"
+                                | "involved"
+                                | "invoked"
+                                | "included"
+                                | "given",
+                            ..
+                        ]
+                    ))
+                    && external_review_action(before))
+            {
+                return true;
+            }
+        }
+        if (matches!(
+            word,
+            "prohibited"
+                | "forbidden"
+                | "disallowed"
+                | "denied"
+                | "revoked"
+                | "disabled"
+                | "banned"
+                | "unavailable"
+                | "unauthorized"
+        ) || (word == "off" && tokens.get(index + 1) == Some(&"limits")))
+            && external_review_action(before)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn external_review_action(words: &[&str]) -> bool {
+    words.iter().any(|word| {
         matches!(
             *word,
             "socrates"
                 | "claude"
                 | "grok"
                 | "cursor"
+                | "review"
                 | "reviewer"
                 | "reviewers"
-                | "external"
-                | "externally"
-                | "outside"
-                | "cloud"
-                | "anyone"
-                | "third"
+                | "providers"
                 | "send"
                 | "sending"
                 | "share"
                 | "sharing"
                 | "upload"
                 | "uploading"
-                | "review"
-                | "transfer"
                 | "transmit"
+                | "transfer"
                 | "disclose"
+                | "disclosure"
                 | "forward"
-                | "remote"
-                | "online"
+                | "forwarding"
+                | "distribute"
+                | "publish"
+                | "export"
+                | "externally"
+                | "outside"
+                | "anyone"
+                | "consent"
+                | "permission"
+        )
+    }) || words.windows(2).any(|pair| {
+        matches!(
+            pair,
+            ["third", "party" | "parties"]
+                | [
+                    "external" | "remote" | "cloud",
+                    "access" | "processing" | "tools" | "providers" | "services"
+                ]
+        )
+    })
+}
+
+/// Restoring a revoked review requires an affirmative instruction about this review.
+fn permits_external_review(normalized: &str) -> bool {
+    let (action, scope) = normalized
+        .split_once(" without ")
+        .map_or((normalized, None), |(a, s)| (a, Some(s)));
+    let create_only = scope.is_none_or(|s| {
+        matches!(
+            s,
+            "creating a new page"
+                | "creating a page"
+                | "creating a new plan page"
+                | "creating a plan page"
         )
     });
-    (denies && outbound)
-        || tokens.contains(&"offline")
-        || [
-            "local only",
-            "chat only",
-            "keep it local",
-            "keep this local",
-            "keep the plan local",
-            "stay in chat",
-            "only in this chat",
-            "draft only in chat",
-            "on device only",
-            "do not use pages",
-            "don t use pages",
-        ]
-        .iter()
-        .any(|phrase| clause.contains(phrase))
-        || clause.ends_with("no pages")
-        || clause.ends_with("no page")
+    create_only
+        && matches!(
+            action,
+            "you may send the plan to socrates"
+                | "you may use external review"
+                | "use socrates to review this page"
+                | "use socrates to review this plan"
+                | "i authorize external review of this plan"
+        )
 }
 
 fn requests_new_page(text: &str) -> bool {
@@ -344,6 +471,19 @@ pub(crate) enum Event {
     Checked(Uuid, Check, Result<(), String>),
 }
 
+impl Event {
+    fn candidate_id(&self) -> Uuid {
+        match self {
+            Self::Start(id)
+            | Self::AncestryChecked(id, _)
+            | Self::Reviewed(id, _)
+            | Self::Poll(id)
+            | Self::Select(id, _)
+            | Self::Checked(id, _, _) => *id,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Check {
     Display,
@@ -497,19 +637,16 @@ impl ChatWidget {
         let local_only = restricts_external_review(text);
         if local_only {
             self.plan_review_gate.restrict_external_review = true;
-        } else if [
-            "you may send the plan to socrates",
-            "you may use external review",
-        ]
-        .iter()
-        .any(|phrase| normalized == *phrase)
-        {
+        } else if permits_external_review(&normalized) {
             self.plan_review_gate.restrict_external_review = false;
         }
         let prohibits_creation = [
             "no new page",
             "no page creation",
             "without creating a page",
+            "without creating a new page",
+            "without creating a plan page",
+            "without creating a new plan page",
             "don t create a page",
             "do not create a page",
             "don t create a new page",
@@ -867,17 +1004,25 @@ impl ChatWidget {
         self.request_redraw();
     }
 
-    fn candidate(&self, id: Uuid) -> Option<&Candidate> {
-        self.plan_review_gate.candidate.as_ref().filter(|c| {
-            c.id == id
-                && Some(c.thread) == self.thread_id()
-                && Some(&c.turn) == self.turn_lifecycle.last_turn_id.as_ref()
-                && Some(&c.text) == self.transcript.latest_proposed_plan_markdown.as_ref()
-                && self.active_mode_kind() == ModeKind::Plan
-                && !self.has_queued_follow_up_messages()
-                && !self.input_queue.user_turn_pending_start
-                && !self.turn_lifecycle.is_running_or_admitted()
-        })
+    pub(crate) fn hold_unverified_plan_event(&mut self, event: &Event) {
+        if self
+            .plan_review_gate
+            .candidate
+            .as_ref()
+            .is_some_and(|c| c.id == event.candidate_id())
+        {
+            self.hold_plan("the connection is no longer verified for local Plan Pages");
+        }
+    }
+
+    fn plan_review_is_current(&self, c: &Candidate) -> bool {
+        Some(c.thread) == self.thread_id()
+            && Some(&c.turn) == self.turn_lifecycle.last_turn_id.as_ref()
+            && Some(&c.text) == self.transcript.latest_proposed_plan_markdown.as_ref()
+            && self.active_mode_kind() == ModeKind::Plan
+            && !self.has_queued_follow_up_messages()
+            && !self.input_queue.user_turn_pending_start
+            && !self.turn_lifecycle.is_running_or_admitted()
     }
 
     fn schedule_plan_poll(&self, id: Uuid) {
@@ -936,9 +1081,18 @@ impl ChatWidget {
 
     /// All authorization checks, including consumption, run on the UI event loop.
     pub(crate) fn advance_plan_review(&mut self, event: Event) -> Option<Work> {
+        let c = self.plan_review_gate.candidate.as_ref()?;
+        if c.id != event.candidate_id() {
+            return None;
+        }
+        if !self.plan_review_is_current(c) {
+            // A queued follow-up or a changed turn retires this receipt permanently.
+            // A late event from a previous candidate must leave its replacement alone.
+            self.invalidate_plan_review();
+            return None;
+        }
         match event {
             Event::Start(id) => {
-                let c = self.candidate(id)?;
                 if !matches!(c.stage, Stage::Queued) {
                     return None;
                 }
@@ -974,8 +1128,8 @@ impl ChatWidget {
                     prior,
                 });
             }
-            Event::AncestryChecked(id, result) => {
-                if !matches!(self.candidate(id)?.stage, Stage::VerifyingAncestry) {
+            Event::AncestryChecked(_, result) => {
+                if !matches!(c.stage, Stage::VerifyingAncestry) {
                     return None;
                 }
                 match result {
@@ -990,7 +1144,6 @@ impl ChatWidget {
                 }
             }
             Event::Reviewed(id, result) => {
-                let c = self.candidate(id)?;
                 if !matches!(c.stage, Stage::Reviewing) {
                     return None;
                 }
@@ -1016,7 +1169,7 @@ impl ChatWidget {
                 }
             }
             Event::Poll(id) => {
-                let Stage::Visible(receipt) = &self.candidate(id)?.stage else {
+                let Stage::Visible(receipt) = &c.stage else {
                     return None;
                 };
                 if self.bottom_pane.active_view_id() == Some(VIEW_ID) {
@@ -1026,14 +1179,13 @@ impl ChatWidget {
                 }
             }
             Event::Select(id, choice) => {
-                self.candidate(id)?;
                 if self.bottom_pane.active_view_id() != Some(VIEW_ID) {
                     return None;
                 }
                 // Accept and dismiss together on the event loop. A previously queued
                 // poll can still distinguish this click from Esc or "stay in Plan mode".
                 self.bottom_pane.dismiss_view_by_id(VIEW_ID);
-                let receipt = match &self.candidate(id)?.stage {
+                let receipt = match &c.stage {
                     Stage::Visible(receipt) => receipt.clone(),
                     Stage::Checking(_, Check::Visible) => {
                         // A stale poll must win over a click. Issue the fresh acceptance read
@@ -1046,7 +1198,6 @@ impl ChatWidget {
                 return self.check_plan_receipt(id, Check::Accept(choice), receipt);
             }
             Event::Checked(id, kind, result) => {
-                let c = self.candidate(id)?;
                 let Stage::Checking(receipt, expected) = &c.stage else {
                     return None;
                 };

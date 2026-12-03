@@ -571,9 +571,10 @@ impl App {
                 self.apply_raw_output_mode(tui, enabled, /*notify*/ false);
             }
             AppEvent::PlanReview(event) => {
-                if app_server.native_plan_pages() == crate::app_server_session::NativePlanPages::VerifiedLocal
-                    && self.chat_widget.native_plan_pages == crate::app_server_session::NativePlanPages::VerifiedLocal
-                    && let Some(plan) = self.chat_widget.process_plan_review(event, app_server.request_handle()) {
+                if app_server.native_plan_pages() != crate::app_server_session::NativePlanPages::VerifiedLocal
+                    || self.chat_widget.native_plan_pages != crate::app_server_session::NativePlanPages::VerifiedLocal {
+                    self.chat_widget.hold_unverified_plan_event(&event);
+                } else if let Some(plan) = self.chat_widget.process_plan_review(event, app_server.request_handle()) {
                     crate::boxed_future!(self.implement_plan_in_fresh_session(tui, app_server, plan)).await?;
                 }
             }

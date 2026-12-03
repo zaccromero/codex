@@ -169,10 +169,10 @@ fn authorized_plan_page_authoring_reaches_only_native_plan_instructions() {
         (
             false,
             ModeKind::Plan,
-            Some("Other plan"),
-            false,
             None,
-            "Other plan",
+            false,
+            Some(bundled.plan.text()),
+            bundled.plan.text(),
             false,
         ),
         (

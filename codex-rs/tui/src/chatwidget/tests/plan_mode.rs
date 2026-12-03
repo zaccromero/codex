@@ -2133,6 +2133,91 @@ async fn native_plan_card_honors_local_only_even_with_a_bound_page() {
 }
 
 #[tokio::test]
+async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_private_drafts() {
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+    const EXISTING_ONLY: &str = "Use Socrates to review this Page without creating a new Page.";
+    for restriction in [
+        "Please refrain from using Socrates.",
+        "Refuse external review.",
+        "Keep this plan private.",
+        "Treat the migration draft as confidential.",
+        "This Page must remain strictly confidential.",
+        "Respect the confidentiality of this plan.",
+        "Keep this between us.",
+        "Do not transfer this plan to outside reviewers.",
+        "Socrates is not permitted to see this draft.",
+        "I object to using Socrates.",
+        "Socrates is off limits.",
+        "Socrates must not be used.",
+    ] {
+        let (mut chat, mut events, mut ops) = page_review_widget().await;
+        begin_review_turn(&mut chat, "queued", REVISED_PLAN);
+        let stale = next_native_review(&mut events);
+        complete_user_message(&mut chat, "revoke", restriction);
+        assert!(chat.advance_plan_review(Event::Start(stale)).is_none());
+        for neutral in [
+            "Continue with the plan.",
+            "You may save to Pages.",
+            "Plan an offline mode for the editor.",
+        ] {
+            complete_user_message(&mut chat, "neutral", neutral);
+            begin_review_turn(&mut chat, "held", REVISED_PLAN);
+            assert!(!review_card_shown(&chat));
+            assert!(
+                std::iter::from_fn(|| events.try_recv().ok())
+                    .all(|e| !matches!(e, AppEvent::PlanReview(_))),
+                "{restriction}"
+            );
+            assert!(
+                ops.try_recv().is_err(),
+                "restricted work must not submit a recovery or review"
+            );
+        }
+        complete_user_message(&mut chat, "explicit", EXISTING_ONLY);
+        begin_review_turn(&mut chat, "renewed", REVISED_PLAN);
+        let id = next_native_review(&mut events);
+        assert!(
+            matches!(chat.advance_plan_review(Event::Start(id)),Some(Work::Review {page:Some(page),..}) if page == REVIEW_PAGE)
+        );
+    }
+
+    let rehearsal = format!(
+        "Use the existing private Plan Page https://chatgpt.com/space/{REVIEW_PAGE} for this local rehearsal. Use its current saved Markdown as the proposal for review. Plan only."
+    );
+    for allowed in [
+        EXISTING_ONLY,
+        rehearsal.as_str(),
+        "Plan an offline mode for the editor.",
+        "Plan private messaging for the editor.",
+    ] {
+        let (mut chat, mut events, mut ops) = page_review_widget().await;
+        complete_user_message(&mut chat, "owner", allowed);
+        begin_review_turn(&mut chat, "review", REVISED_PLAN);
+        let id = next_native_review(&mut events);
+        assert!(
+            matches!(chat.advance_plan_review(Event::Start(id)),Some(Work::Review {page:Some(page),..}) if page == REVIEW_PAGE)
+        );
+        assert!(ops.try_recv().is_err());
+    }
+
+    // The same grant cannot ask the planner to create a replacement if the named Page is absent.
+    let (mut chat, mut events, mut ops) = make_chatwidget_manual(Some("gpt-5")).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.set_feature_enabled(Feature::CollaborationModes, true);
+    let mask = collaboration_modes::plan_mask(chat.model_catalog.as_ref()).unwrap();
+    chat.set_collaboration_mask(mask);
+    complete_user_message(&mut chat, "owner", EXISTING_ONLY);
+    begin_review_turn(&mut chat, "unbound", REVISED_PLAN);
+    assert!(!review_card_shown(&chat));
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .all(|e| !matches!(e, AppEvent::PlanReview(_)))
+    );
+    assert!(ops.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn native_plan_card_reopens_with_prior_blockers_and_holds_damaged_history() {
     use crate::plan_review::Finding;
     use crate::plan_review::ReviewOutcome;
@@ -2328,6 +2413,55 @@ async fn native_plan_card_requires_a_saved_page_and_recovers_once_without_releas
                 "a standalone PASS cannot approve any saved Page"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn native_plan_card_retires_a_receipt_when_its_poll_loses_turn_or_connection() {
+    use crate::plan_review::Receipt;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Check;
+    use plan_review_gate::Choice;
+    use plan_review_gate::Event;
+
+    for (escape, connection_lost) in [(true, false), (false, false), (false, true)] {
+        let (mut chat, mut events, mut ops) = page_review_widget().await;
+        begin_review_turn(&mut chat, "visible", REVISED_PLAN);
+        let id = next_native_review(&mut events);
+        chat.advance_plan_review(Event::Start(id));
+        let receipt = Receipt::for_test(
+            chat.thread_id().unwrap(),
+            Some(REVIEW_PAGE.into()),
+            Some(1),
+            REVISED_PLAN,
+        );
+        chat.advance_plan_review(Event::Reviewed(id, Ok(ReviewOutcome::Passed(receipt))));
+        chat.advance_plan_review(Event::Checked(id, Check::Display, Ok(())));
+        assert!(review_card_shown(&chat));
+        if escape {
+            chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+            assert!(!review_card_shown(&chat));
+        }
+        if connection_lost {
+            chat.hold_unverified_plan_event(&Event::Poll(uuid::Uuid::new_v4()));
+            assert!(
+                review_card_shown(&chat),
+                "an obsolete event cannot retire the current card"
+            );
+            chat.hold_unverified_plan_event(&Event::Poll(id));
+        } else {
+            chat.input_queue.user_turn_pending_start = true;
+            assert!(chat.advance_plan_review(Event::Poll(id)).is_none());
+            chat.input_queue.user_turn_pending_start = false;
+        }
+        assert!(!review_card_shown(&chat));
+        // Even a reopened stale view must not be able to arm another acceptance check.
+        chat.open_plan_implementation_prompt(Some(id));
+        assert!(
+            chat.advance_plan_review(Event::Select(id, Choice::Current))
+                .is_none()
+        );
+        assert!(ops.try_recv().is_err());
     }
 }
 
