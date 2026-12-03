@@ -2455,7 +2455,8 @@ fn page_create_item(page: &str, title: &str) -> ThreadItemPayload {
 
 #[tokio::test]
 async fn native_plan_card_rebinds_generic_create_and_holds_multiple_or_conflicting_results() {
-    use plan_review_gate::{Event, Work};
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
     const NEW: &str = "page_22222222222222222222222222222222";
     const OTHER: &str = "page_33333333333333333333333333333333";
     for case in ["one", "two", "wrong-title", "missing"] {
@@ -2639,7 +2640,8 @@ async fn unverified_local_daemon_holds_card_without_reviewer_submission() {
 
 #[tokio::test]
 async fn native_plan_card_fork_of_fork_waits_for_adverse_packet_ancestry_before_review() {
-    use plan_review_gate::{Event, Work};
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
     let ancestor = ThreadId::new();
     let parent = ThreadId::new();
     let digest = crate::plan_review::sha256(b"rejected");
