@@ -79,3 +79,73 @@ fn full_page_rejects_stale_or_malformed_content_sequence() {
         assert!(snapshot("p", &p).is_err());
     }
 }
+
+#[tokio::test]
+async fn fork_ancestry_reads_only_verified_links_and_rejects_unrelated_or_corrupt_metadata() {
+    let current = ThreadId::new();
+    let parent = ThreadId::new();
+    let grandparent = ThreadId::new();
+    let foreign = ThreadId::new();
+    for case in [
+        "valid",
+        "foreign",
+        "mismatched-response",
+        "mismatched-parent",
+        "cycle",
+        "unavailable",
+    ] {
+        let mut queried = vec![];
+        let expected = if case == "foreign" {
+            foreign
+        } else {
+            grandparent
+        };
+        let verdict = walk_fork_ancestry(current, parent, vec![expected], |id| {
+            queried.push(id);
+            let returned = if case == "mismatched-response" {
+                foreign
+            } else {
+                id
+            };
+            let next = if id == current {
+                Some(if case == "mismatched-parent" {
+                    foreign
+                } else {
+                    parent
+                })
+            } else if id == parent {
+                Some(if case == "cycle" {
+                    current
+                } else {
+                    grandparent
+                })
+            } else {
+                None
+            };
+            std::future::ready(if case == "unavailable" {
+                Err("read failed".into())
+            } else {
+                Ok((returned.to_string(), next.map(|id| id.to_string())))
+            })
+        })
+        .await;
+        assert_eq!(verdict.is_ok(), case == "valid", "{case}");
+        assert!(!queried.contains(&foreign));
+        if case == "valid" {
+            assert_eq!(queried, vec![current, parent]);
+        }
+    }
+    let mut links = 0;
+    let too_deep = walk_fork_ancestry(current, parent, vec![foreign], |id| {
+        links += 1;
+        let next = if id == current {
+            parent
+        } else {
+            ThreadId::new()
+        };
+        std::future::ready(Ok((id.to_string(), Some(next.to_string()))))
+    })
+    .await;
+    assert!(too_deep.is_err());
+    assert_eq!(links, 8);
+}

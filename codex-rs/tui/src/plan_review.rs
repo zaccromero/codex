@@ -183,6 +183,69 @@ async fn read_page(
     snapshot(page_id, &page)
 }
 
+/// Read only the local app-server's fork links. Packet origins never select an RPC target.
+pub(crate) async fn verify_fork_ancestry(
+    handle: &AppServerRequestHandle,
+    thread: ThreadId,
+    parent: ThreadId,
+    origins: Vec<ThreadId>,
+) -> Result<(), String> {
+    use codex_app_server_protocol::ThreadReadParams;
+    use codex_app_server_protocol::ThreadReadResponse;
+    let walk = walk_fork_ancestry(thread, parent, origins, |id| async move {
+        let response: ThreadReadResponse = handle
+            .request_typed(ClientRequest::ThreadRead {
+                request_id: RequestId::String(Uuid::new_v4().to_string()),
+                params: ThreadReadParams {
+                    thread_id: id.to_string(),
+                    include_turns: false,
+                },
+            })
+            .await
+            .map_err(|_| "The app server could not verify the fork ancestry.".to_owned())?;
+        Ok((response.thread.id, response.thread.forked_from_id))
+    });
+    tokio::time::timeout(Duration::from_secs(10), walk)
+        .await
+        .map_err(|_| "Verifying the fork ancestry timed out.".to_owned())?
+}
+
+async fn walk_fork_ancestry<F, Fut>(
+    thread: ThreadId,
+    parent: ThreadId,
+    origins: Vec<ThreadId>,
+    mut read: F,
+) -> Result<(), String>
+where
+    F: FnMut(ThreadId) -> Fut,
+    Fut: std::future::Future<Output = Result<(String, Option<String>), String>>,
+{
+    const MAX_LINKS: usize = 8;
+    let invalid =
+        || "The app server did not confirm the prior Socrates packet's fork ancestry.".to_owned();
+    let mut needed: HashSet<_> = origins.into_iter().collect();
+    let mut visited = HashSet::from([thread]);
+    let mut current = thread;
+    for _ in 0..MAX_LINKS {
+        let (returned, next) = read(current).await?;
+        let next = next
+            .and_then(|id| ThreadId::from_string(&id).ok())
+            .ok_or_else(invalid)?;
+        if returned != current.to_string()
+            || (current == thread && next != parent)
+            || !visited.insert(next)
+        {
+            return Err(invalid());
+        }
+        needed.remove(&next);
+        if needed.is_empty() {
+            return Ok(());
+        }
+        current = next;
+    }
+    Err(invalid())
+}
+
 pub(crate) async fn review(
     home: PathBuf,
     handle: AppServerRequestHandle,

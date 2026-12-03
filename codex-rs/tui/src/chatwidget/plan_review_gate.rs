@@ -16,9 +16,9 @@ const PACKET_PREFIX: &str = "\nNative Socrates revision packet: ";
 const CORRECTION_PREFIX: &str = "Revise this plan to address the independent Socrates findings.";
 
 // This transcript record can only add review obligations. It never restores an approval.
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct RevisionPacket {
-    thread_id: String,
+    thread_id: ThreadId,
     page_id: Option<String>,
     prior: Vec<Finding>,
     open_ids: Vec<String>,
@@ -33,6 +33,85 @@ fn words(text: &str) -> String {
         .join(" ")
 }
 
+/// A restriction on a provider, a transfer, or the destination holds outbound review.
+/// Evaluate clauses independently so an instruction not to create a Page does not
+/// revoke permission to review an existing one in the next sentence.
+fn restricts_external_review(text: &str) -> bool {
+    text.split(['.', '!', '?', ';', ',', '\n']).any(|sentence| {
+        words(sentence)
+            .split(" but ")
+            .any(restricts_external_clause)
+    })
+}
+
+fn restricts_external_clause(clause: &str) -> bool {
+    let tokens: Vec<_> = clause.split_whitespace().collect();
+    let denies = tokens.iter().any(|word| {
+        matches!(
+            *word,
+            "no" | "not"
+                | "never"
+                | "without"
+                | "avoid"
+                | "skip"
+                | "stop"
+                | "disable"
+                | "forbid"
+                | "prevent"
+        )
+    }) || clause.contains("don t")
+        || clause.contains("can t");
+    let outbound = tokens.iter().any(|word| {
+        matches!(
+            *word,
+            "socrates"
+                | "claude"
+                | "grok"
+                | "cursor"
+                | "reviewer"
+                | "reviewers"
+                | "external"
+                | "externally"
+                | "outside"
+                | "cloud"
+                | "anyone"
+                | "third"
+                | "send"
+                | "sending"
+                | "share"
+                | "sharing"
+                | "upload"
+                | "uploading"
+                | "review"
+                | "transfer"
+                | "transmit"
+                | "disclose"
+                | "forward"
+                | "remote"
+                | "online"
+        )
+    });
+    (denies && outbound)
+        || tokens.contains(&"offline")
+        || [
+            "local only",
+            "chat only",
+            "keep it local",
+            "keep this local",
+            "keep the plan local",
+            "stay in chat",
+            "only in this chat",
+            "draft only in chat",
+            "on device only",
+            "do not use pages",
+            "don t use pages",
+        ]
+        .iter()
+        .any(|phrase| clause.contains(phrase))
+        || clause.ends_with("no pages")
+        || clause.ends_with("no page")
+}
+
 fn requests_new_page(text: &str) -> bool {
     static CREATE: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
         || {
@@ -45,10 +124,44 @@ fn requests_new_page(text: &str) -> bool {
 }
 
 fn generic_page_creation(text: &str) -> bool {
-    matches!(
-        words(text).as_str(),
+    let normalized = words(text);
+    let request = normalized.strip_prefix("please ").unwrap_or(&normalized);
+    let (action, purpose) = request
+        .split_once(" for ")
+        .map_or((request, None), |(action, purpose)| (action, Some(purpose)));
+    let plain_action = matches!(
+        action,
         "create a plan page" | "create a new plan page" | "make a plan page" | "create a page"
-    )
+    );
+    plain_action
+        && purpose.is_none_or(|purpose| {
+            let body = text.trim().trim_end_matches(['.', '!']);
+            !body.contains([
+                '.', '!', '?', ',', ';', '\n', '“', '”', '‘', '’', '"', ':', '/',
+            ]) && !has_title_reference(text)
+                && Target::from_ids(text).is_none()
+                && !purpose.is_empty()
+                && !purpose.split_whitespace().any(|word| {
+                    matches!(
+                        word,
+                        "page"
+                            | "pages"
+                            | "or"
+                            | "but"
+                            | "except"
+                            | "instead"
+                            | "another"
+                            | "not"
+                            | "never"
+                            | "named"
+                            | "titled"
+                            | "called"
+                            | "create"
+                            | "make"
+                            | "use"
+                    )
+                })
+        })
 }
 
 /// A Page read is a candidate only when its complete title is what the owner named.
@@ -162,6 +275,17 @@ impl Target {
 
     fn from_text(text: &str) -> Option<Self> {
         let by_id = Self::from_ids(text);
+        let normalized = words(text);
+        let action = normalized.strip_prefix("please ").unwrap_or(&normalized);
+        // A referenced ID is not the identity of a Page that has yet to be created.
+        if by_id.is_some()
+            && ["create ", "make ", "start "]
+                .iter()
+                .any(|prefix| action.starts_with(prefix))
+            && requests_new_page(text)
+        {
+            return Some(Self::Ambiguous);
+        }
         // With both a title and an ID, wait until Pages corroborates both designators.
         if by_id == Some(Self::Ambiguous) {
             return by_id;
@@ -213,6 +337,7 @@ pub(crate) enum Choice {
 #[derive(Debug)]
 pub(crate) enum Event {
     Start(Uuid),
+    AncestryChecked(Uuid, Result<(), String>),
     Reviewed(Uuid, Result<ReviewOutcome, String>),
     Poll(Uuid),
     Select(Uuid, Choice),
@@ -228,6 +353,12 @@ pub(crate) enum Check {
 
 #[derive(Debug)]
 pub(crate) enum Work {
+    VerifyAncestry {
+        id: Uuid,
+        thread: ThreadId,
+        parent: ThreadId,
+        origins: Vec<ThreadId>,
+    },
     Review {
         id: Uuid,
         thread: ThreadId,
@@ -246,6 +377,7 @@ pub(crate) enum Work {
 #[derive(Debug)]
 enum Stage {
     Queued,
+    VerifyingAncestry,
     Reviewing,
     Checking(Receipt, Check),
     Visible(Receipt),
@@ -264,6 +396,7 @@ struct Candidate {
 
 #[derive(Debug, Default)]
 struct PriorReview {
+    pending_packets: Vec<RevisionPacket>,
     findings: Vec<Finding>,
     rejected: Vec<String>,
     incomplete: bool,
@@ -272,6 +405,7 @@ struct PriorReview {
 
 #[derive(Debug, Default)]
 pub(super) struct Gate {
+    pending_packets: Vec<RevisionPacket>,
     target: Target,
     pub(super) live_plan_turn: Option<String>,
     rejected: Vec<String>,
@@ -315,6 +449,7 @@ impl ChatWidget {
                 g.by_page.insert(
                     page.to_owned(),
                     PriorReview {
+                        pending_packets: std::mem::take(&mut g.pending_packets),
                         findings: std::mem::take(&mut g.prior),
                         rejected: std::mem::take(&mut g.rejected),
                         incomplete: g.incomplete_prior,
@@ -326,6 +461,7 @@ impl ChatWidget {
                 .page()
                 .and_then(|p| g.by_page.remove(p))
                 .unwrap_or_default();
+            g.pending_packets = prior.pending_packets;
             g.prior = prior.findings;
             g.rejected = prior.rejected;
             g.incomplete_prior = prior.incomplete;
@@ -341,6 +477,7 @@ impl ChatWidget {
         self.invalidate_plan_review();
         // Native correction text includes untrusted reviewer descriptions. Only owner input may
         // designate a replacement target. This marker is preserved through history replay.
+        let new_turn = self.plan_review_gate.binding_turn.as_deref() != turn;
         self.plan_review_gate.binding_turn = turn.map(str::to_owned);
         if text.starts_with(PAGE_RECOVERY_PREFIX) {
             self.plan_review_gate.page_recovery_attempted = true;
@@ -357,37 +494,7 @@ impl ChatWidget {
             return;
         }
         let normalized = words(text);
-        static NO_DISCLOSURE: std::sync::LazyLock<Option<regex_lite::Regex>> =
-            std::sync::LazyLock::new(|| {
-                regex_lite::Regex::new(
-                    r"\b(?:do not|don t|must not|never|no|without) (?:send(?:ing)?|shar(?:e|ing)|upload(?:ing)?|submit(?:ting)?|us(?:e|ing)|contact(?:ing)?|ask(?:ing)?|call(?:ing)?|run(?:ning)?)\b.*\b(?:socrates|reviewer|external|externally|cloud|anyone|claude|grok|cursor)\b",
-                )
-                .ok()
-            });
-        let local_only = NO_DISCLOSURE
-            .as_ref()
-            .is_none_or(|pattern| pattern.is_match(&normalized))
-            || normalized.ends_with("no pages")
-            || normalized.ends_with("no page")
-            || [
-                "local only",
-                "chat only",
-                "keep it local",
-                "keep this local",
-                "keep the plan local",
-                "stay in chat",
-                "only in this chat",
-                "draft only in chat",
-                "no external",
-                "no cloud",
-                "do not use pages",
-                "don t use pages",
-                "do not send externally",
-                "don t send externally",
-                "without external review",
-            ]
-            .iter()
-            .any(|phrase| normalized.contains(phrase));
+        let local_only = restricts_external_review(text);
         if local_only {
             self.plan_review_gate.restrict_external_review = true;
         } else if [
@@ -450,8 +557,10 @@ impl ChatWidget {
                 if matches!(
                     self.plan_review_gate.target,
                     Target::Standalone | Target::NeedsPage
-                ) || (self.plan_review_gate.title_request.as_deref() != Some(text)
-                    && has_title_reference(text)) =>
+                ) || ((new_turn
+                    || self.plan_review_gate.title_request.as_deref() != Some(text))
+                    && (has_title_reference(text)
+                        || (requests_new_page(text) && !prohibits_creation))) =>
             {
                 self.plan_review_gate.creation_key = None;
                 self.plan_review_gate.explicit = false;
@@ -472,11 +581,17 @@ impl ChatWidget {
             .split_once(PACKET_PREFIX)
             .and_then(|(_, json)| serde_json::from_str::<RevisionPacket>(json).ok());
         let Some(packet) = packet.filter(|p| {
-            [self.thread_id(), self.forked_from]
-                .into_iter()
-                .flatten()
-                .any(|id| id.to_string() == p.thread_id)
+            p.page_id.is_some()
                 && p.page_id.as_deref() == self.plan_review_gate.target.page()
+                && !p.open_ids.is_empty()
+                && p.open_ids
+                    .iter()
+                    .all(|id| p.prior.iter().any(|f| f.id == *id))
+                && p.prior.iter().all(|f| {
+                    matches!(f.severity.as_str(), "P0" | "P1")
+                        && !f.id.trim().is_empty()
+                        && !f.description.trim().is_empty()
+                })
                 && !p.prior.is_empty()
                 && !p.rejected_digests.is_empty()
                 && p.rejected_digests
@@ -486,6 +601,17 @@ impl ChatWidget {
             self.plan_review_gate.incomplete_prior = true;
             return;
         };
+        if Some(packet.thread_id) == self.thread_id() || Some(packet.thread_id) == self.forked_from
+        {
+            self.merge_adverse_packet(packet);
+        } else if self.forked_from.is_some() {
+            self.plan_review_gate.pending_packets.push(packet);
+        } else {
+            self.plan_review_gate.incomplete_prior = true;
+        }
+    }
+
+    fn merge_adverse_packet(&mut self, packet: RevisionPacket) {
         for finding in packet.prior {
             if !self
                 .plan_review_gate
@@ -567,7 +693,14 @@ impl ChatWidget {
         {
             return;
         }
-        if create && !metadata.is_some_and(|m| m["namespace"] == "plans") {
+        if create
+            && !metadata.is_some_and(|m| {
+                m["namespace"] == "plans"
+                    && arguments["title"]
+                        .as_str()
+                        .is_some_and(|t| !t.trim().is_empty() && m["title"] == t)
+            })
+        {
             return;
         }
         if let Some(title) = &title
@@ -769,6 +902,16 @@ impl ChatWidget {
         let tx = self.app_event_tx.clone();
         let home = self.config.codex_home.to_path_buf();
         let task = match work {
+            Work::VerifyAncestry {
+                id,
+                thread,
+                parent,
+                origins,
+            } => tokio::spawn(async move {
+                let result =
+                    plan_review::verify_fork_ancestry(&handle, thread, parent, origins).await;
+                tx.send(AppEvent::PlanReview(Event::AncestryChecked(id, result)));
+            }),
             Work::Review {
                 id,
                 thread,
@@ -799,7 +942,27 @@ impl ChatWidget {
                 if !matches!(c.stage, Stage::Queued) {
                     return None;
                 }
-                let (thread, text) = (c.thread, c.text.clone());
+                let thread = c.thread;
+                if !self.plan_review_gate.pending_packets.is_empty() {
+                    let Some(parent) = self.forked_from else {
+                        self.hold_plan("the fork ancestry is unavailable");
+                        return None;
+                    };
+                    let origins = self
+                        .plan_review_gate
+                        .pending_packets
+                        .iter()
+                        .map(|packet| packet.thread_id)
+                        .collect();
+                    self.plan_review_gate.candidate.as_mut()?.stage = Stage::VerifyingAncestry;
+                    return Some(Work::VerifyAncestry {
+                        id,
+                        thread,
+                        parent,
+                        origins,
+                    });
+                }
+                let text = c.text.clone();
                 let page = Some(self.plan_review_gate.target.page()?.to_owned());
                 let prior = self.plan_review_gate.prior.clone();
                 self.plan_review_gate.candidate.as_mut()?.stage = Stage::Reviewing;
@@ -810,6 +973,21 @@ impl ChatWidget {
                     text,
                     prior,
                 });
+            }
+            Event::AncestryChecked(id, result) => {
+                if !matches!(self.candidate(id)?.stage, Stage::VerifyingAncestry) {
+                    return None;
+                }
+                match result {
+                    Err(error) => self.hold_plan(&error),
+                    Ok(()) => {
+                        for packet in std::mem::take(&mut self.plan_review_gate.pending_packets) {
+                            self.merge_adverse_packet(packet);
+                        }
+                        // Recheck the restored digests before queueing any independent review.
+                        self.start_plan_review();
+                    }
+                }
             }
             Event::Reviewed(id, result) => {
                 let c = self.candidate(id)?;
@@ -848,6 +1026,13 @@ impl ChatWidget {
                 }
             }
             Event::Select(id, choice) => {
+                self.candidate(id)?;
+                if self.bottom_pane.active_view_id() != Some(VIEW_ID) {
+                    return None;
+                }
+                // Accept and dismiss together on the event loop. A previously queued
+                // poll can still distinguish this click from Esc or "stay in Plan mode".
+                self.bottom_pane.dismiss_view_by_id(VIEW_ID);
                 let receipt = match &self.candidate(id)?.stage {
                     Stage::Visible(receipt) => receipt.clone(),
                     Stage::Checking(_, Check::Visible) => {
@@ -956,7 +1141,7 @@ impl ChatWidget {
             return;
         };
         let packet = RevisionPacket {
-            thread_id: thread.to_string(),
+            thread_id: thread,
             page_id: self.plan_review_gate.target.page().map(str::to_owned),
             prior: self.plan_review_gate.prior.clone(),
             open_ids,

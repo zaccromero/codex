@@ -90,7 +90,7 @@ pub(super) fn selection_view_params(
                 is_current: false,
                 actions: implement_actions,
                 disabled_reason: implement_disabled_reason,
-                dismiss_on_select: true,
+                dismiss_on_select: review_id.is_none(),
                 ..Default::default()
             },
             SelectionItem {
@@ -100,7 +100,7 @@ pub(super) fn selection_view_params(
                 is_current: false,
                 actions: clear_context_actions,
                 disabled_reason: clear_context_disabled_reason,
-                dismiss_on_select: true,
+                dismiss_on_select: review_id.is_none(),
                 ..Default::default()
             },
             SelectionItem {

@@ -2056,7 +2056,10 @@ async fn native_plan_card_distinguishes_no_create_from_read_only_on_existing_pag
     use plan_review_gate::Event;
 
     for (request, may_revise) in [
-        ("Revise this Page, but do not create a new Page.", true),
+        (
+            "Use Socrates to review this Page but do not create a new Page.",
+            true,
+        ),
         ("Review this Page read-only.", false),
     ] {
         let (mut chat, mut events, mut ops) = page_review_widget().await;
@@ -2099,6 +2102,10 @@ async fn native_plan_card_honors_local_only_even_with_a_bound_page() {
         "no cloud",
         "Plan this in chat, no Pages.",
         "Do not send the plan to Socrates.",
+        "No Socrates review.",
+        "Do not share the plan outside this chat.",
+        "Skip the external reviewer.",
+        "Keep this draft offline.",
         "Don't use an external reviewer.",
         "Review it without sharing this with anyone.",
     ] {
@@ -2347,6 +2354,11 @@ async fn native_plan_card_serializes_click_with_an_outstanding_page_poll() {
             );
             chat.advance_plan_review(Event::Reviewed(id, Ok(ReviewOutcome::Passed(receipt))));
             chat.advance_plan_review(Event::Checked(id, Check::Display, Ok(())));
+            if choice == Choice::Fresh {
+                chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+            }
+            chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+            // Terminal input can be handled while a poll is already queued ahead of Select.
             assert!(matches!(
                 chat.advance_plan_review(Event::Poll(id)),
                 Some(Work::Check {
@@ -2354,9 +2366,14 @@ async fn native_plan_card_serializes_click_with_an_outstanding_page_poll() {
                     ..
                 })
             ));
+            let selected = std::iter::from_fn(|| events.try_recv().ok())
+                .find_map(|event| match event {
+                    AppEvent::PlanReview(event @ Event::Select(_, _)) => Some(event),
+                    _ => None,
+                })
+                .expect("the keypress queued a selection");
             assert!(
-                chat.advance_plan_review(Event::Select(id, choice))
-                    .is_none(),
+                chat.advance_plan_review(selected).is_none(),
                 "one Page read at a time"
             );
             assert!(
@@ -2423,6 +2440,59 @@ async fn native_plan_card_rebinding_the_same_page_retains_prior_blockers() {
     );
 }
 
+fn page_create_item(page: &str, title: &str) -> ThreadItemPayload {
+    let mut item = page_read_item(page, title, "codex_apps");
+    if let ThreadItemPayload::McpToolCall {
+        tool, arguments, ..
+    } = &mut item
+    {
+        *tool = "chatgpt_space.create_page".into();
+        *arguments =
+            serde_json::json!({"title":title,"namespace":"plans","idempotency_key":"user-plan"});
+    }
+    item
+}
+
+#[tokio::test]
+async fn native_plan_card_rebinds_generic_create_and_holds_multiple_or_conflicting_results() {
+    use plan_review_gate::{Event, Work};
+    const NEW: &str = "page_22222222222222222222222222222222";
+    const OTHER: &str = "page_33333333333333333333333333333333";
+    for case in ["one", "two", "wrong-title", "missing"] {
+        let (mut chat, mut events, _ops) = page_review_widget().await;
+        complete_user_message(
+            &mut chat,
+            "replace",
+            "Create a Plan Page for the migration.",
+        );
+        let mut created = page_create_item(NEW, "Migration");
+        if case == "wrong-title"
+            && let ThreadItemPayload::McpToolCall { arguments, .. } = &mut created
+        {
+            arguments["title"] = serde_json::json!("Unrelated");
+        }
+        if case != "missing" {
+            chat.observe_plan_page_tool(&created, "turn-1");
+        }
+        if case == "two" {
+            chat.observe_plan_page_tool(&page_create_item(OTHER, "Another migration"), "turn-1");
+        }
+        begin_review_turn(&mut chat, "review-new", REVISED_PLAN);
+        if case == "one" {
+            let id = next_native_review(&mut events);
+            assert!(
+                matches!(chat.advance_plan_review(Event::Start(id)),Some(Work::Review{page:Some(p),..}) if p == NEW)
+            );
+        } else {
+            assert!(
+                std::iter::from_fn(|| events.try_recv().ok())
+                    .all(|e| !matches!(e, AppEvent::PlanReview(Event::Start(_))))
+            );
+        }
+        assert!(!review_card_shown(&chat));
+    }
+}
+
 #[tokio::test]
 async fn native_plan_card_creation_requires_matching_request_title_and_turn() {
     use plan_review_gate::Event;
@@ -2433,6 +2503,30 @@ async fn native_plan_card_creation_requires_matching_request_title_and_turn() {
         (titled, "Agent Memory Pilot", "old-turn", false),
         (titled, "Agent Memory Pilot", "turn-1", true),
         ("Create a plan page", "Pilot", "turn-1", true),
+        (
+            "Create a Plan Page for the migration.",
+            "Migration plan",
+            "turn-1",
+            true,
+        ),
+        (
+            "Create a Plan Page for the migration.",
+            "Migration plan",
+            "another-turn",
+            false,
+        ),
+        (
+            "Create a Plan Page for the migration or use another Page",
+            "Pilot",
+            "turn-1",
+            false,
+        ),
+        (
+            "Create a Plan Page for the migration or use page_11111111111111111111111111111111",
+            "Pilot",
+            "turn-1",
+            false,
+        ),
         ("Create a page", "Pilot", "turn-1", true),
         ("Discuss the pilot", "Pilot", "turn-1", false),
     ] {
@@ -2442,15 +2536,7 @@ async fn native_plan_card_creation_requires_matching_request_title_and_turn() {
         let mask = collaboration_modes::plan_mask(chat.model_catalog.as_ref()).unwrap();
         chat.set_collaboration_mask(mask);
         complete_user_message(&mut chat, "owner", request);
-        let mut item = page_read_item(REVIEW_PAGE, title, "codex_apps");
-        if let ThreadItemPayload::McpToolCall {
-            tool, arguments, ..
-        } = &mut item
-        {
-            *tool = "chatgpt_space.create_page".into();
-            *arguments = serde_json::json!({"title":title,"namespace":"plans","idempotency_key":"user-plan"});
-        }
-        chat.observe_plan_page_tool(&item, turn);
+        chat.observe_plan_page_tool(&page_create_item(REVIEW_PAGE, title), turn);
         begin_review_turn(&mut chat, "completed", REVISED_PLAN);
         if eligible {
             let id = next_native_review(&mut events);
@@ -2549,4 +2635,56 @@ async fn unverified_local_daemon_holds_card_without_reviewer_submission() {
         !std::iter::from_fn(|| events.try_recv().ok())
             .any(|event| matches!(event, AppEvent::PlanReview(_)))
     );
+}
+
+#[tokio::test]
+async fn native_plan_card_fork_of_fork_waits_for_adverse_packet_ancestry_before_review() {
+    use plan_review_gate::{Event, Work};
+    let ancestor = ThreadId::new();
+    let parent = ThreadId::new();
+    let digest = crate::plan_review::sha256(b"rejected");
+    let prompt = format!(
+        "Revise this plan to address the independent Socrates findings.\nNative Socrates revision packet: {}",
+        serde_json::json!({"thread_id":ancestor, "page_id":REVIEW_PAGE,
+        "prior":[{"id":"P1-2","severity":"P1","description":"Verify rollback"}],
+        "open_ids":["P1-2"],"rejected_digests":[digest]})
+    );
+    for (plan, verified) in [
+        (REVISED_PLAN, true),
+        (REVISED_PLAN, false),
+        ("rejected", true),
+    ] {
+        let (mut chat, mut events, _ops) = page_review_widget().await;
+        chat.forked_from = Some(parent);
+        complete_user_message(&mut chat, "inherited", &prompt);
+        begin_review_turn(&mut chat, "fork-review", plan);
+        let first = next_native_review(&mut events);
+        assert!(matches!(chat.advance_plan_review(Event::Start(first)),
+            Some(Work::VerifyAncestry { thread, parent: immediate, origins, .. })
+            if Some(thread) == chat.thread_id() && immediate == parent && origins == vec![ancestor]));
+        assert!(!review_card_shown(&chat));
+        let result = if verified {
+            Ok(())
+        } else {
+            Err("unrelated thread".into())
+        };
+        assert!(
+            chat.advance_plan_review(Event::AncestryChecked(first, result))
+                .is_none()
+        );
+        let _ = chat.advance_plan_review(Event::AncestryChecked(first, Ok(())));
+        if verified && plan != "rejected" {
+            let next = next_native_review(&mut events);
+            assert!(
+                matches!(chat.advance_plan_review(Event::Start(next)), Some(Work::Review {prior, ..})
+                if prior.len() == 1 && prior[0].id == "P1-2")
+            );
+        } else {
+            assert!(
+                std::iter::from_fn(|| events.try_recv().ok())
+                    .all(|e| !matches!(e, AppEvent::PlanReview(Event::Start(_))))
+            );
+        }
+        assert!(!review_card_shown(&chat));
+    }
 }
