@@ -52,6 +52,8 @@ fn instruction_updates_are_applied_once_in_retained_history() {
             ResolvedModelMessages::bundled().collaboration_modes(),
             /*update_plan_enabled*/ true,
             /*custom_model_catalog*/ false,
+            /*app_server_client_name*/ None,
+            /*custom_catalog_url*/ false,
         ));
         let expected: ResponseItem = ContextualUserFragment::into(CollaborationModeInstructions {
             instructions: instructions.unwrap_or_default().to_string(),
@@ -105,11 +107,161 @@ fn catalog_collaboration_messages_select_mode_variant() {
                 messages,
                 /*update_plan_enabled*/ true,
                 /*custom_model_catalog*/ false,
+                /*app_server_client_name*/ None,
+                /*custom_catalog_url*/ false,
             );
 
             assert_eq!(state.instructions.as_deref(), Some(expected));
         }
     }
+}
+
+#[test]
+fn authorized_plan_page_authoring_reaches_only_native_plan_instructions() {
+    let bundled = ResolvedModelMessages::bundled().collaboration_modes();
+    let clause = include_str!("../../../assets/agent/tui_plan_page.md").trim_end();
+    for (client, mode, catalog, custom, settings, expected, appends) in [
+        (
+            Some("codex-tui"),
+            ModeKind::Plan,
+            Some("Hosted plan policy"),
+            false,
+            None,
+            "Hosted plan policy",
+            true,
+        ),
+        (
+            Some("codex-tui"),
+            ModeKind::Plan,
+            None,
+            false,
+            Some(bundled.plan.text()),
+            bundled.plan.text(),
+            true,
+        ),
+        (
+            Some("codex-tui"),
+            ModeKind::Plan,
+            Some("Hosted plan policy"),
+            false,
+            Some("No external writes"),
+            "Hosted plan policy",
+            false,
+        ),
+        (
+            Some("codex-tui"),
+            ModeKind::Plan,
+            Some("Hosted plan policy"),
+            false,
+            Some(bundled.plan.text()),
+            "Hosted plan policy",
+            true,
+        ),
+        (
+            Some("another-client"),
+            ModeKind::Plan,
+            Some("Other plan"),
+            false,
+            None,
+            "Other plan",
+            false,
+        ),
+        (
+            None,
+            ModeKind::Plan,
+            Some("Other plan"),
+            false,
+            None,
+            "Other plan",
+            false,
+        ),
+        (
+            Some("codex-tui"),
+            ModeKind::Default,
+            None,
+            false,
+            Some("Default policy"),
+            "Default policy",
+            false,
+        ),
+        (
+            Some("codex-tui"),
+            ModeKind::Plan,
+            Some("Custom plan"),
+            true,
+            None,
+            "Custom plan",
+            false,
+        ),
+        (
+            Some("codex-tui"),
+            ModeKind::Plan,
+            Some(""),
+            false,
+            None,
+            "",
+            false,
+        ),
+        (
+            Some("codex-tui"),
+            ModeKind::Plan,
+            None,
+            false,
+            Some("Private policy"),
+            "Private policy",
+            false,
+        ),
+    ] {
+        let messages = ResolvedCollaborationModeMessages {
+            plan: catalog
+                .map(ResolvedMessage::Catalog)
+                .unwrap_or(bundled.plan),
+            ..bundled
+        };
+        let state = CollaborationModeState::from_collaboration_mode(
+            &collaboration_mode(mode, settings),
+            messages,
+            true,
+            custom,
+            client,
+            /*custom_catalog_url*/ false,
+        );
+        let rendered = state
+            .render_fragment_diff(PreviousSectionState::Absent)
+            .1
+            .unwrap()
+            .render()
+            .expect_text();
+        let body = if appends {
+            format!("{expected}\n\n{clause}")
+        } else {
+            expected.to_owned()
+        };
+        assert_eq!(
+            rendered,
+            format!("{COLLABORATION_MODE_OPEN_TAG}{body}{COLLABORATION_MODE_CLOSE_TAG}")
+        );
+    }
+}
+
+#[test]
+fn configured_provider_catalog_url_keeps_its_own_plan_policy() {
+    let messages = ResolvedCollaborationModeMessages {
+        plan: ResolvedMessage::Catalog("Provider-defined plan policy"),
+        ..ResolvedModelMessages::bundled().collaboration_modes()
+    };
+    let state = CollaborationModeState::from_collaboration_mode(
+        &collaboration_mode(ModeKind::Plan, None),
+        messages,
+        true,
+        false,
+        Some("codex-tui"),
+        true,
+    );
+    assert_eq!(
+        state.instructions.as_deref(),
+        Some("Provider-defined plan policy")
+    );
 }
 
 #[test]
@@ -123,6 +275,8 @@ fn empty_catalog_collaboration_message_suppresses_legacy_instructions() {
         messages,
         /*update_plan_enabled*/ true,
         /*custom_model_catalog*/ false,
+        /*app_server_client_name*/ None,
+        /*custom_catalog_url*/ false,
     );
 
     assert_eq!(
@@ -148,6 +302,8 @@ fn missing_catalog_collaboration_message_uses_legacy_instructions() {
             messages,
             /*update_plan_enabled*/ true,
             /*custom_model_catalog*/ false,
+            /*app_server_client_name*/ None,
+            /*custom_catalog_url*/ false,
         );
         assert_eq!(
             state.instructions.as_deref(),
@@ -172,6 +328,8 @@ fn legacy_collaboration_mode_snapshots_refresh_catalog_messages_once() {
                 messages,
                 /*update_plan_enabled*/ true,
                 /*custom_model_catalog*/ false,
+                /*app_server_client_name*/ None,
+                /*custom_catalog_url*/ false,
             );
 
             assert_eq!(
@@ -217,5 +375,7 @@ fn collaboration_mode_state(mode: ModeKind, instructions: &str) -> Collaboration
         ResolvedModelMessages::bundled().collaboration_modes(),
         /*update_plan_enabled*/ true,
         /*custom_model_catalog*/ false,
+        /*app_server_client_name*/ None,
+        /*custom_catalog_url*/ false,
     )
 }

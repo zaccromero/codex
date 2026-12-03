@@ -347,6 +347,8 @@ impl Session {
                 model_messages.collaboration_modes(),
                 turn_context.config.update_plan_enabled,
                 turn_context.config.model_catalog.is_some(),
+                turn_context.app_server_client_name.as_deref(),
+                turn_context.provider.info().model_catalog_url.is_some(),
             ));
         }
         if !crate::guardian::is_basic_session_source(&turn_context.session_source) {
