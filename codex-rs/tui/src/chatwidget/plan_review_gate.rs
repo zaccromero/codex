@@ -6,6 +6,7 @@ use crate::plan_review::Receipt;
 use crate::plan_review::ReviewOutcome;
 use crate::plan_review::{self};
 use codex_app_server_client::AppServerRequestHandle;
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 pub(super) const VIEW_ID: &str = "plan-implementation";
@@ -165,7 +166,7 @@ impl Target {
         if by_id.is_some() {
             return by_id;
         }
-        if requested_title(text).is_some() {
+        if generic_page_creation(text) || requested_title(text).is_some() {
             return Some(Self::NeedsPage);
         }
         let lower = text.to_ascii_lowercase();
@@ -252,6 +253,7 @@ struct Candidate {
     text: String,
     stage: Stage,
     pending_choice: Option<Choice>,
+    task: Option<AbortOnDropHandle<()>>,
 }
 
 #[derive(Debug, Default)]
@@ -274,10 +276,19 @@ pub(super) struct Gate {
     incomplete_prior: bool,
     page_recovery_attempted: bool,
     restrict_writes: bool,
+    restrict_creation: bool,
+    restrict_external_review: bool,
     explicit: bool,
     prior: Vec<Finding>,
     revisions: usize,
     candidate: Option<Candidate>,
+}
+
+#[cfg(test)]
+impl Gate {
+    pub(super) fn running_task(&self) -> Option<tokio::task::AbortHandle> {
+        Some(self.candidate.as_ref()?.task.as_ref()?.abort_handle())
+    }
 }
 
 impl ChatWidget {
@@ -337,47 +348,88 @@ impl ChatWidget {
             return;
         }
         let normalized = words(text);
-        let has_restriction = [
-            "local only",
-            "chat only",
-            "keep it local",
-            "stay in chat",
-            "only in this chat",
-            "draft only in chat",
-            "no external",
-            "no cloud",
-            "no page",
+        static NO_DISCLOSURE: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(
+            || {
+                regex_lite::Regex::new(
+                    r"\b(?:do not|don t|must not|never|no|without) (?:send(?:ing)?|shar(?:e|ing)|upload(?:ing)?|submit(?:ting)?|us(?:e|ing)|contact(?:ing)?|ask(?:ing)?|call(?:ing)?|run(?:ning)?)\b.*\b(?:socrates|reviewer|external|externally|cloud|anyone|claude|grok|cursor)\b",
+                )
+                .unwrap()
+            },
+        );
+        let local_only = NO_DISCLOSURE.is_match(&normalized)
+            || [
+                "local only",
+                "chat only",
+                "keep it local",
+                "keep this local",
+                "keep the plan local",
+                "stay in chat",
+                "only in this chat",
+                "draft only in chat",
+                "no external",
+                "no cloud",
+                "do not send externally",
+                "don t send externally",
+                "without external review",
+            ]
+            .iter()
+            .any(|phrase| normalized.contains(phrase));
+        if local_only {
+            self.plan_review_gate.restrict_external_review = true;
+        } else if [
+            "you may send the plan to socrates",
+            "you may use external review",
+        ]
+        .iter()
+        .any(|phrase| normalized == *phrase)
+        {
+            self.plan_review_gate.restrict_external_review = false;
+        }
+        let prohibits_creation = [
             "no new page",
-            "without saving",
+            "no page creation",
             "without creating a page",
-            "without updating the page",
-            "don t save",
-            "do not save",
-            "never save",
-            "don t publish",
-            "do not publish",
             "don t create a page",
             "do not create a page",
             "don t create a new page",
             "do not create a new page",
             "don t create a plan page",
             "do not create a plan page",
+        ]
+        .iter()
+        .any(|phrase| normalized.contains(phrase));
+        let permits_creation =
+            normalized == "you may create a plan page" || generic_page_creation(text);
+        if prohibits_creation {
+            self.plan_review_gate.restrict_creation = true;
+        } else if permits_creation {
+            self.plan_review_gate.restrict_creation = false;
+        }
+        let prohibits_writes = [
+            "read only",
+            "no page edits",
+            "without saving",
+            "without updating the page",
+            "don t save",
+            "do not save",
+            "never save",
+            "don t publish",
+            "do not publish",
             "don t write to pages",
             "do not write to pages",
             "don t update the page",
             "do not update the page",
         ]
         .iter()
-        .any(|phrase| normalized.contains(phrase));
-        if has_restriction {
-            self.plan_review_gate.restrict_writes = true;
-        } else if [
-            "you may save to pages",
-            "you may create a plan page",
-            "save the plan to pages",
-        ]
-        .iter()
         .any(|phrase| normalized.contains(phrase))
+            || normalized == "no page"
+            || normalized == "no pages";
+        if prohibits_writes || local_only {
+            self.plan_review_gate.restrict_writes = true;
+        } else if permits_creation
+            || ["you may save to pages", "save the plan to pages"]
+                .iter()
+                .any(|phrase| normalized == *phrase)
         {
             self.plan_review_gate.restrict_writes = false;
         }
@@ -408,8 +460,10 @@ impl ChatWidget {
             .split_once(PACKET_PREFIX)
             .and_then(|(_, json)| serde_json::from_str::<RevisionPacket>(json).ok());
         let Some(packet) = packet.filter(|p| {
-            self.thread_id()
-                .is_some_and(|id| id.to_string() == p.thread_id)
+            [self.thread_id(), self.forked_from]
+                .into_iter()
+                .flatten()
+                .any(|id| id.to_string() == p.thread_id)
                 && p.page_id.as_deref() == self.plan_review_gate.target.page()
                 && !p.prior.is_empty()
                 && !p.rejected_digests.is_empty()
@@ -464,6 +518,7 @@ impl ChatWidget {
         let title = request.and_then(requested_title);
         let read = tool == "chatgpt_space.read_page" && title.is_some();
         let create = !self.plan_review_gate.restrict_writes
+            && !self.plan_review_gate.restrict_creation
             && tool == "chatgpt_space.create_page"
             && arguments["namespace"] == "plans"
             && self
@@ -471,11 +526,8 @@ impl ChatWidget {
                 .creation_key
                 .as_deref()
                 .is_none_or(|key| arguments["idempotency_key"] == key)
-            && request.is_none_or(|request| {
-                requests_new_page(request)
-                    && (title.is_some()
-                        || self.plan_review_gate.creation_key.is_some()
-                            && generic_page_creation(request))
+            && request.map_or(self.plan_review_gate.creation_key.is_some(), |request| {
+                requests_new_page(request) && (title.is_some() || generic_page_creation(request))
             });
         if !read && !create {
             return;
@@ -498,6 +550,9 @@ impl ChatWidget {
         if let Some(Target::Named(required)) = request.and_then(Target::from_ids)
             && page != Some(required.as_str())
         {
+            return;
+        }
+        if create && !metadata.is_some_and(|m| m["namespace"] == "plans") {
             return;
         }
         if let Some(title) = &title
@@ -529,6 +584,10 @@ impl ChatWidget {
     }
 
     pub(super) fn start_plan_review(&mut self) {
+        if self.plan_review_gate.restrict_external_review {
+            self.hold_plan("this request restricts external Page access and Socrates review");
+            return;
+        }
         let (Some(thread), Some(turn), Some(text)) = (
             self.thread_id(),
             self.turn_lifecycle.last_turn_id.clone(),
@@ -599,6 +658,7 @@ impl ChatWidget {
             text,
             stage: Stage::Queued,
             pending_choice: None,
+            task: None,
         });
         self.add_info_message("Socrates is reviewing the proposed plan.".into(), None);
         self.app_event_tx
@@ -606,8 +666,16 @@ impl ChatWidget {
     }
 
     fn recover_plan_page(&mut self, thread: ThreadId, text: &str) {
-        if self.plan_review_gate.restrict_writes {
-            self.hold_plan("this request restricts Page writes; an inline plan cannot release the implementation card");
+        let gate = &self.plan_review_gate;
+        let can_create = !gate.restrict_writes && !gate.restrict_creation;
+        if !can_create
+            && gate
+                .title_request
+                .as_deref()
+                .and_then(requested_title)
+                .is_none()
+        {
+            self.hold_plan("this request restricts creating a Page and no existing Page is bound");
             return;
         }
         if self.plan_review_gate.page_recovery_attempted {
@@ -619,15 +687,22 @@ impl ChatWidget {
             return;
         };
         let action = match &self.plan_review_gate.target {
-            Target::Standalone | Target::NeedsPage if self.plan_review_gate.title_request.as_deref().is_none_or(|r|
+            Target::Standalone | Target::NeedsPage if can_create && self.plan_review_gate.title_request.as_deref().is_none_or(|r|
                 requests_new_page(r) && (requested_title(r).is_some() || generic_page_creation(r))) => {
                 let digest = plan_review::sha256(text.as_bytes());
                 format!("If the original request permits saved Pages, create a private draft Plan Page through Pages with namespace=plans and idempotency key codex-plan-{thread}-{digest}. Use an existing user-designated Page instead if one was specified.")
             }
             _ => "Locate the existing Page the user designated; preserve the specified target. If the evidence still leaves several possibilities, ask which Page to use.".to_owned(),
         };
+        let access = if gate.restrict_writes {
+            "Read only. Do not create or update a Page."
+        } else if gate.restrict_creation {
+            "Do not create a Page. Revise only the designated existing Page when authorized."
+        } else {
+            "Save the requested plan there when authorized."
+        };
         let instruction = format!(
-            "{PAGE_RECOVERY_PREFIX} {action} Respect any restrictions on writing or creating Pages. Save the requested plan there when authorized, read back its stored blocks, and return that exact Markdown as the revised proposal."
+            "{PAGE_RECOVERY_PREFIX} {action} {access} Read back its stored blocks and return that exact Markdown as the revised proposal."
         );
         self.plan_review_gate.page_recovery_attempted = true;
         self.add_info_message(
@@ -683,27 +758,26 @@ impl ChatWidget {
         let work = self.advance_plan_review(event)?;
         let tx = self.app_event_tx.clone();
         let home = self.config.codex_home.to_path_buf();
-        match work {
+        let task = match work {
             Work::Review {
                 id,
                 thread,
                 page,
                 text,
                 prior,
-            } => {
-                tokio::spawn(async move {
-                    let result = plan_review::review(home, handle, thread, page, text, prior).await;
-                    tx.send(AppEvent::PlanReview(Event::Reviewed(id, result)));
-                });
-            }
-            Work::Check { id, kind, receipt } => {
-                tokio::spawn(async move {
-                    let result = plan_review::revalidate(handle, &receipt).await;
-                    tx.send(AppEvent::PlanReview(Event::Checked(id, kind, result)));
-                });
-            }
+            } => tokio::spawn(async move {
+                let result = plan_review::review(home, handle, thread, page, text, prior).await;
+                tx.send(AppEvent::PlanReview(Event::Reviewed(id, result)));
+            }),
+            Work::Check { id, kind, receipt } => tokio::spawn(async move {
+                let result = plan_review::revalidate(handle, &receipt).await;
+                tx.send(AppEvent::PlanReview(Event::Checked(id, kind, result)));
+            }),
             Work::ImplementFresh(plan) => return Some(plan),
-        }
+        };
+        // Retiring a proposal also cancels queued Page reads and provider submissions.
+        let task = AbortOnDropHandle::new(task);
+        self.plan_review_gate.candidate.as_mut()?.task = Some(task);
         None
     }
 

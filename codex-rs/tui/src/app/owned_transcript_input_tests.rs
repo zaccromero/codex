@@ -284,7 +284,7 @@ fn complete_plan_turn(app: &mut App) {
                 id: "owner".into(),
                 client_id: None,
                 content: vec![UserInput::Text {
-                    text: "Update https://chatgpt.com/space/page_5cbab22a8658819192553ec6b7dc0f5b"
+                    text: "Update https://chatgpt.com/space/page_11111111111111111111111111111111"
                         .into(),
                     text_elements: vec![],
                 }],

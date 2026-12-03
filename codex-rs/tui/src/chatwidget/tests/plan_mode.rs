@@ -1760,7 +1760,7 @@ async fn plan_update_renders_history_cell() {
     assert!(blob.contains("Write tests"));
 }
 
-const REVIEW_PAGE: &str = "page_5cbab22a8658819192553ec6b7dc0f5b";
+const REVIEW_PAGE: &str = "page_11111111111111111111111111111111";
 const REVISED_PLAN: &str = "# Revised plan\n\nRun the acceptance check.";
 
 fn begin_review_turn(chat: &mut ChatWidget, turn: &str, plan: &str) {
@@ -1992,7 +1992,7 @@ async fn native_plan_card_holds_ambiguous_or_unresolved_page_without_reviewer_fa
     for request in [
         "Revise the Plan Page",
         "Revise https://chatgpt.com/space/page_invalid",
-        "Use page_5cbab22a8658819192553ec6b7dc0f5b and page_6cbab22a8658819192553ec6b7dc0f5b",
+        "Use page_11111111111111111111111111111111 and page_22222222222222222222222222222222",
     ] {
         let (mut chat, mut rx, _ops) = make_chatwidget_manual(Some("gpt-5")).await;
         chat.thread_id = Some(ThreadId::new());
@@ -2006,6 +2006,120 @@ async fn native_plan_card_holds_ambiguous_or_unresolved_page_without_reviewer_fa
             std::iter::from_fn(|| rx.try_recv().ok())
                 .all(|e| !matches!(e, AppEvent::PlanReview(Event::Start(_))))
         );
+    }
+}
+
+#[tokio::test]
+async fn native_plan_card_cancels_a_running_review_when_external_access_is_revoked() {
+    use plan_review_gate::Event;
+
+    let (mut chat, mut events, _ops) = page_review_widget().await;
+    let server = Box::pin(crate::start_embedded_app_server_for_picker(
+        chat.config_ref(),
+    ))
+    .await
+    .unwrap();
+    begin_review_turn(&mut chat, "queued", REVISED_PLAN);
+    let id = next_native_review(&mut events);
+    // Hold the real journal lock so this task cannot read or send the draft.
+    let journal = chat.config_ref().codex_home.join("plan-reviews");
+    let key = crate::plan_review::sha256(REVIEW_PAGE.as_bytes());
+    let lock =
+        std::fs::File::create(journal.join(format!("{}-{key}.lock", chat.thread_id().unwrap())))
+            .unwrap();
+    lock.try_lock().unwrap();
+    chat.process_plan_review(Event::Start(id), server.request_handle());
+    let job = chat.plan_review_gate.running_task().unwrap();
+    tokio::task::yield_now().await;
+    assert!(!job.is_finished());
+
+    complete_user_message(&mut chat, "private", "Do not send the plan to Socrates.");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !job.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("revoking consent must cancel the worker while the journal is still locked");
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .all(|event| !matches!(event, AppEvent::PlanReview(Event::Reviewed(_, _))))
+    );
+    assert!(!review_card_shown(&chat));
+}
+
+#[tokio::test]
+async fn native_plan_card_distinguishes_no_create_from_read_only_on_existing_pages() {
+    use crate::plan_review::Finding;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Event;
+
+    for (request, may_revise) in [
+        ("Revise this Page, but do not create a new Page.", true),
+        ("Review this Page read-only.", false),
+    ] {
+        let (mut chat, mut events, mut ops) = page_review_widget().await;
+        complete_user_message(&mut chat, "scope", request);
+        begin_review_turn(&mut chat, "initial", REVISED_PLAN);
+        let id = next_native_review(&mut events);
+        chat.advance_plan_review(Event::Start(id));
+        chat.advance_plan_review(Event::Reviewed(
+            id,
+            Ok(ReviewOutcome::Rejected(vec![Finding {
+                id: "coverage".into(),
+                severity: "P1".into(),
+                description: "Cover the failing case.".into(),
+            }])),
+        ));
+        assert!(!review_card_shown(&chat));
+        if may_revise {
+            let Op::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+                panic!("expected revision of the existing Page");
+            };
+            assert!(matches!(&items[0], UserInput::Text { text, .. }
+                if text.contains(&format!("Save the revised plan on {REVIEW_PAGE}"))));
+        } else {
+            assert!(
+                ops.try_recv().is_err(),
+                "read-only must never request a write"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_plan_card_honors_local_only_even_with_a_bound_page() {
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+
+    for restriction in [
+        "keep this local",
+        "no external review",
+        "no cloud",
+        "Do not send the plan to Socrates.",
+        "Don't use an external reviewer.",
+        "Review it without sharing this with anyone.",
+    ] {
+        let (mut chat, mut events, mut ops) = page_review_widget().await;
+        begin_review_turn(&mut chat, "queued", REVISED_PLAN);
+        let old = next_native_review(&mut events);
+        complete_user_message(&mut chat, "private", restriction);
+        assert!(chat.advance_plan_review(Event::Start(old)).is_none());
+        complete_user_message(&mut chat, "save", "You may save to Pages.");
+        begin_review_turn(&mut chat, "local", REVISED_PLAN);
+        assert!(!review_card_shown(&chat));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .all(|event| !matches!(event, AppEvent::PlanReview(Event::Start(_))))
+        );
+        assert!(ops.try_recv().is_err());
+        complete_user_message(&mut chat, "consent", "You may use external review.");
+        begin_review_turn(&mut chat, "permitted", REVISED_PLAN);
+        let id = next_native_review(&mut events);
+        assert!(matches!(
+            chat.advance_plan_review(Event::Start(id)),
+            Some(Work::Review { .. })
+        ));
     }
 }
 
@@ -2034,9 +2148,13 @@ async fn native_plan_card_reopens_with_prior_blockers_and_holds_damaged_history(
     let UserInput::Text { text, .. } = &items[0] else {
         panic!("expected correction text")
     };
-    for healthy in [false, true] {
+    for (healthy, forked) in [(false, false), (true, false), (true, true)] {
         let (mut resumed, mut events, _ops) = page_review_widget().await;
-        resumed.thread_id = origin.thread_id;
+        if forked {
+            resumed.forked_from = origin.thread_id;
+        } else {
+            resumed.thread_id = origin.thread_id;
+        }
         let text = if healthy {
             text.clone()
         } else {
@@ -2083,7 +2201,7 @@ fn page_read_item(id: &str, title: &str, server: &str) -> ThreadItemPayload {
 async fn native_plan_card_only_binds_the_requested_title_from_the_pages_server() {
     use plan_review_gate::Event;
     use plan_review_gate::Work;
-    let second = "page_6cbab22a8658819192553ec6b7dc0f5b";
+    let second = "page_22222222222222222222222222222222";
     for duplicate in [true, false] {
         let (mut chat, mut events, mut ops) = make_chatwidget_manual(Some("gpt-5")).await;
         chat.thread_id = Some(ThreadId::new());
@@ -2307,21 +2425,21 @@ async fn native_plan_card_rebinding_the_same_page_retains_prior_blockers() {
 async fn native_plan_card_creation_requires_matching_request_title_and_turn() {
     use plan_review_gate::Event;
     use plan_review_gate::Work;
-    for (title, turn, eligible) in [
-        ("Memory", "turn-1", false),
-        ("Agent Memory Pilot", "old-turn", false),
-        ("Agent Memory Pilot", "turn-1", true),
+    let titled = "Create a Plan Page titled ‘Agent Memory Pilot’";
+    for (request, title, turn, eligible) in [
+        (titled, "Memory", "turn-1", false),
+        (titled, "Agent Memory Pilot", "old-turn", false),
+        (titled, "Agent Memory Pilot", "turn-1", true),
+        ("Create a plan page", "Pilot", "turn-1", true),
+        ("Create a page", "Pilot", "turn-1", true),
+        ("Discuss the pilot", "Pilot", "turn-1", false),
     ] {
         let (mut chat, mut events, _ops) = make_chatwidget_manual(Some("gpt-5")).await;
         chat.thread_id = Some(ThreadId::new());
         chat.set_feature_enabled(Feature::CollaborationModes, true);
         let mask = collaboration_modes::plan_mask(chat.model_catalog.as_ref()).unwrap();
         chat.set_collaboration_mask(mask);
-        complete_user_message(
-            &mut chat,
-            "owner",
-            "Create a Plan Page titled ‘Agent Memory Pilot’",
-        );
+        complete_user_message(&mut chat, "owner", request);
         let mut item = page_read_item(REVIEW_PAGE, title, "codex_apps");
         if let ThreadItemPayload::McpToolCall {
             tool, arguments, ..
@@ -2350,7 +2468,7 @@ async fn native_plan_card_creation_requires_matching_request_title_and_turn() {
 async fn native_plan_card_holds_conflicting_designators_even_with_an_existing_binding() {
     use plan_review_gate::Event;
     use plan_review_gate::Work;
-    let id = "page_6cbab22a8658819192553ec6b7dc0f5b";
+    let id = "page_22222222222222222222222222222222";
     let both = format!("Use the Plan Page titled “Beta”. Consult {id} as background.");
     for (request, candidate, title, eligible) in [
         ("Use the “Beta” or “Gamma” Plan Page", id, "Beta", false),
