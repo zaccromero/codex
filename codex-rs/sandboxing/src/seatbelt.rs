@@ -818,6 +818,7 @@ fn create_seatbelt_command_args(
     .map_err(|err| err.to_string())
 }
 
+#[cfg(test)]
 pub(crate) fn create_seatbelt_command_args_with_profile(
     args: CreateSeatbeltCommandArgsParams<'_>,
     profile: MacosSeatbeltProfile,

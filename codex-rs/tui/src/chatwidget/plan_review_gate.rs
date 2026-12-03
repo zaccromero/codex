@@ -170,6 +170,40 @@ fn restricts_external_clause(clause: &str) -> bool {
 }
 
 fn external_review_action(words: &[&str]) -> bool {
+    // A destination applies to handling this material. A request to review
+    // without creating another cloud Page still authorizes the existing review.
+    let destination = words.iter().any(|word| {
+        matches!(
+            *word,
+            "public"
+                | "publicly"
+                | "internet"
+                | "online"
+                | "network"
+                | "cloud"
+                | "remote"
+                | "external"
+        )
+    });
+    let handling = words.iter().any(|word| {
+        matches!(
+            *word,
+            "put"
+                | "post"
+                | "make"
+                | "place"
+                | "store"
+                | "copy"
+                | "move"
+                | "leave"
+                | "keep"
+                | "go"
+                | "host"
+        )
+    });
+    if destination && (words.len() == 1 || handling) {
+        return true;
+    }
     words.iter().any(|word| {
         matches!(
             *word,

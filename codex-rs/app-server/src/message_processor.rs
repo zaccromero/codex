@@ -1869,6 +1869,22 @@ impl MessageProcessor {
                     codex_app_server_protocol::McpServerEventStreamStopResponse {}.into(),
                 ))
             }
+            ClientRequest::PlanPageRead { params, .. } => {
+                if cfg!(target_os = "macos")
+                    && matches!(
+                        session.origin,
+                        crate::transport::ConnectionOrigin::InProcess
+                            | crate::transport::ConnectionOrigin::LocalDaemonSocket
+                    )
+                    && app_server_client_name.as_deref() == Some("codex-tui")
+                {
+                    self.mcp_processor.read_plan_page(&request_id, params).await
+                } else {
+                    Err(invalid_request(
+                        "Plan Page review requires a local Mac TUI connection",
+                    ))
+                }
+            }
             ClientRequest::McpServerToolCall { params, .. } => {
                 self.mcp_processor
                     .mcp_server_tool_call(&request_id, params)

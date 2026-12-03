@@ -8,13 +8,14 @@ mod tests;
 
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_protocol::ClientRequest;
-use codex_app_server_protocol::McpServerToolCallParams;
-use codex_app_server_protocol::McpServerToolCallResponse;
+use codex_app_server_protocol::PlanPageReadParams;
+use codex_app_server_protocol::PlanPageReadResponse;
 use codex_app_server_protocol::RequestId;
 use codex_protocol::ThreadId;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
+#[cfg(test)]
 use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
@@ -158,29 +159,21 @@ async fn read_page(
     thread_id: ThreadId,
     page_id: &str,
 ) -> Result<(u64, String), String> {
-    let request = ClientRequest::McpServerToolCall {
+    // This method is deliberately distinct from the direct MCP RPC. An older daemon
+    // that cannot check the live connector policy must hold the implementation card.
+    let request = ClientRequest::PlanPageRead {
         request_id: RequestId::String(Uuid::new_v4().to_string()),
-        params: McpServerToolCallParams {
+        params: PlanPageReadParams {
             thread_id: thread_id.to_string(),
-            environment_id: None,
-            server: "codex_apps".into(),
-            tool: "chatgpt_space.read_page".into(),
-            arguments: Some(json!({"page_id":page_id, "view":"full"})),
-            meta: None,
+            page_id: page_id.to_owned(),
         },
     };
-    let response: McpServerToolCallResponse =
+    let response: PlanPageReadResponse =
         tokio::time::timeout(Duration::from_secs(30), handle.request_typed(request))
             .await
             .map_err(|_| "Reading the saved Plan Page timed out.".to_string())?
-            .map_err(|e| format!("Could not read the saved Plan Page: {e}"))?;
-    if response.is_error == Some(true) {
-        return Err("Pages rejected the saved-plan read.".into());
-    }
-    let page = response
-        .structured_content
-        .ok_or("Pages omitted the structured full Page.")?;
-    snapshot(page_id, &page)
+            .map_err(|e| format!("Could not obtain an authorized saved Plan Page read: {e}"))?;
+    snapshot(page_id, &response.page)
 }
 
 /// Read only the local app-server's fork links. Packet origins never select an RPC target.

@@ -118,6 +118,7 @@ use url::Url;
 
 mod account;
 pub(crate) mod conversation_history;
+mod plan_page;
 mod telemetry;
 
 use account::McpToolAccountError;

@@ -212,6 +212,23 @@ pub struct McpServerEventStreamNotification {
     pub notification: McpServerEventNotification,
 }
 
+/// Read the exact saved Plan Page for a native review. The server checks the live
+/// connector policy on each call. A requirement for interactive approval holds the read.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct PlanPageReadParams {
+    pub thread_id: String,
+    pub page_id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct PlanPageReadResponse {
+    pub page: JsonValue,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]

@@ -1118,6 +1118,7 @@ mod tests {
             let _ = delivered_tx.send(result);
         });
         let client = RemoteAppServerClient {
+            verified_local_daemon: false,
             command_tx,
             event_rx,
             pending_events: VecDeque::new(),

@@ -315,3 +315,103 @@ async fn next_model_step_uses_the_in_flight_apps_refresh() -> anyhow::Result<()>
     assert_eq!(calendar_advertised, [true, false]);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_plan_page_reads_recheck_connector_and_account_policy_before_each_call()
+-> anyhow::Result<()> {
+    use core_test_support::apps_test_server::recorded_apps_tool_calls;
+    use std::sync::Mutex;
+    use wiremock::Mock;
+    use wiremock::Request;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::body_partial_json;
+    use wiremock::matchers::method;
+
+    // This test only addresses loopback mock services, with a synthetic account and document.
+    const PAGE: &str = "page_11111111111111111111111111111111";
+    let server = responses::start_mock_server().await;
+    let tools = vec![
+        json!({"name":"chatgpt_space.read_page","description":"Read a synthetic Page",
+        "inputSchema":{"type":"object","properties":{"page_id":{"type":"string"},"view":{"type":"string"}}},
+        "annotations":{"readOnlyHint":true},
+        "_meta":{"connector_id":"fixture-pages","connector_name":"chatgpt_space","link_id":"fixture-link",
+            "_codex_apps":{"connector_id":"fixture-pages","invocation_context":"fixture-context"}}}),
+    ];
+    let apps = AppsTestServer::mount_with_tools(&server, Arc::new(Mutex::new(tools))).await?;
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method":"tools/call"})))
+        .respond_with(|request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("fixture call");
+            ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0","id":body["id"],"result":{
+                "content":[],"structuredContent":{"metadata":{"page_id":PAGE,"namespace":"plans"},"content":{"markdown":"inert"}}}}))
+        }).with_priority(1).mount(&server).await;
+
+    let fixture = apps_enabled_builder(apps.chatgpt_base_url)
+        .build(&server)
+        .await?;
+    wait_for_mcp_server(&fixture.codex, CODEX_APPS_MCP_SERVER_NAME).await?;
+    let mut allowed_calls = 0;
+    for (policy, permitted) in [
+        (
+            "[apps.fixture-pages.links.fixture-link]\ndefault_tools_approval_mode='approve'",
+            true,
+        ),
+        (
+            "[apps.fixture-pages.links.fixture-link]\ndefault_tools_approval_mode='prompt'\n[apps.fixture-pages.links.other]\ndefault_tools_approval_mode='approve'",
+            false,
+        ),
+        ("[apps.fixture-pages]\nenabled=false", false),
+        (
+            "[apps.fixture-pages.tools.\"chatgpt_space.read_page\"]\nenabled=false\napproval_mode='approve'",
+            false,
+        ),
+        (
+            "[apps.fixture-pages.tools.\"chatgpt_space.read_page\"]\napproval_mode='prompt'",
+            false,
+        ),
+        (
+            "[apps.fixture-pages.tools.\"chatgpt_space.read_page\"]\napproval_mode='writes'",
+            true,
+        ),
+        (
+            "[apps.fixture-pages.tools.\"chatgpt_space.read_page\"]\napproval_mode='auto'",
+            true,
+        ),
+    ] {
+        let current = fixture.codex.config().await;
+        let mut next = fixture.config.clone();
+        next.config_layer_stack = next.config_layer_stack.with_user_config(
+            &next.codex_home.join("config.toml"),
+            toml::from_str(policy)?,
+        )?;
+        assert_eq!(
+            fixture.codex.refresh_runtime_config(current, next).await,
+            codex_core::ConfigRefreshOutcome::Published
+        );
+        let result = fixture.codex.read_plan_page(PAGE).await;
+        if permitted {
+            assert_eq!(result?["content"]["markdown"], "inert");
+            allowed_calls += 1;
+        } else {
+            let error = result.expect_err("a restricted read cannot produce Page bytes");
+            if policy.contains("'prompt'") {
+                assert!(
+                    error.to_string().contains("interactive connector approval"),
+                    "{error}"
+                );
+            }
+        }
+        let calls = recorded_apps_tool_calls(&server).await;
+        assert_eq!(calls.len(), allowed_calls, "{policy}");
+        assert!(
+            calls
+                .iter()
+                .all(|call| call["params"]["name"] == "chatgpt_space.read_page"
+                    && call["params"]["arguments"] == json!({"page_id":PAGE,"view":"full"})
+                    && call["params"]["_meta"]["_codex_apps"]["invocation_context"]
+                        == "fixture-context")
+        );
+    }
+    fixture.codex.shutdown_and_wait().await?;
+    Ok(())
+}

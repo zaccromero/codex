@@ -8,6 +8,41 @@ fn page() -> Value {
            ],"markdown":"First \n\n二"}})
 }
 
+// Exercise the real private RPC through the native embedded picker. No external service or
+// signed-in account participates in this test.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_plan_page_rpc_keeps_disabled_apps_on_hold() -> color_eyre::Result<()> {
+    let home = tempfile::TempDir::new()?;
+    let mock = wiremock::MockServer::start().await;
+    let uri = mock.uri();
+    app_test_support::MockResponsesConfig::new(&uri)
+        .disable_feature(codex_features::Feature::Apps)
+        .with_root_config(&format!(r#"chatgpt_base_url = "{uri}""#))
+        .write(home.path())?;
+    let config = core_test_support::load_default_config_for_test(&home).await;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
+    let thread = server.start_thread(&config).await?.session.thread_id;
+    let error = read_page(
+        &server.request_handle(),
+        thread,
+        "page_11111111111111111111111111111111",
+    )
+    .await
+    .expect_err("a disabled connector must hold the picker");
+    assert!(
+        error.contains("Apps are disabled for this thread"),
+        "{error}"
+    );
+    assert!(
+        core_test_support::apps_test_server::recorded_apps_tool_calls(&mock)
+            .await
+            .is_empty()
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
 #[test]
 fn accepts_current_full_page_preserving_exact_bytes() {
     assert_eq!(snapshot("p", &page()), Ok((2, "First \n\n二".into())));

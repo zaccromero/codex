@@ -90,6 +90,27 @@ impl McpRequestProcessor {
             .map(|()| None)
     }
 
+    pub(crate) async fn read_plan_page(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: codex_app_server_protocol::PlanPageReadParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let (_, thread) = self.load_thread(&params.thread_id).await?;
+        ensure_direct_input_allowed(thread.as_ref()).await?;
+        let outgoing = Arc::clone(&self.outgoing);
+        let response_id = request_id.clone();
+        self.spawn_mcp_request(request_id, async move {
+            let result = thread
+                .read_plan_page(&params.page_id)
+                .await
+                .map(|page| codex_app_server_protocol::PlanPageReadResponse { page })
+                .map_err(mcp_operation_error);
+            outgoing.send_result(response_id, result).await;
+        })
+        .await;
+        Ok(None)
+    }
+
     pub(crate) async fn mcp_server_tool_call(
         &self,
         request_id: &ConnectionRequestId,

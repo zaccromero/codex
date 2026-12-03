@@ -2140,6 +2140,11 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
     for restriction in [
         "Please refrain from using Socrates.",
         "Refuse external review.",
+        "Do not put this plan online.",
+        "Never put the draft in the cloud.",
+        "Do not make the Page public.",
+        "Do not put it on a remote service.",
+        "Never post the draft to the internet.",
         "Keep this plan private.",
         "Treat the migration draft as confidential.",
         "This Page must remain strictly confidential.",
@@ -2188,6 +2193,8 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
     for allowed in [
         EXISTING_ONLY,
         rehearsal.as_str(),
+        "Use Socrates to review this Page without creating a new Page in the cloud.",
+        "Plan an editor that works without network access.",
         "Plan an offline mode for the editor.",
         "Plan private messaging for the editor.",
     ] {
