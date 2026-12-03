@@ -651,7 +651,7 @@ mod tests {
         let stream = |events: &[&Value]| {
             events
                 .iter()
-                .map(|e| e.to_string())
+                .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join("\n")
         };

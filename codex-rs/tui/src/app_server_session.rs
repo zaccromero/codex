@@ -412,6 +412,7 @@ pub(crate) struct AppServerSession {
     task_tool_capabilities_dir: Option<AbsolutePathBuf>,
     task_search_generation: Arc<AtomicU64>,
     remote_cwd_override: Option<PathBuf>,
+    native_plan_pages: NativePlanPages,
     thread_params_mode: ThreadParamsMode,
     /// Explicit CLI provider selection, distinct from resolved configuration defaults.
     pub(crate) model_provider_override: Option<String>,
@@ -487,6 +488,41 @@ pub(crate) enum ResumeModelSettings {
     PreserveExistingThread,
     /// Restore the saved settings and reapply the side-chat instructions on cold resume.
     PreserveSideConversation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativePlanPages {
+    Standard,
+    UnverifiedLocal,
+    VerifiedLocal,
+}
+
+impl NativePlanPages {
+    fn for_connection(
+        macos: bool,
+        implicit: bool,
+        target: &crate::AppServerTarget,
+        embedded: bool,
+        verified_daemon: bool,
+        server_os: Option<&str>,
+    ) -> Self {
+        use crate::AppServerTarget;
+        if !macos || !implicit {
+            return Self::Standard;
+        }
+        match target {
+            AppServerTarget::Embedded if embedded => Self::VerifiedLocal,
+            AppServerTarget::LocalDaemon { .. }
+                if !embedded && verified_daemon && server_os == Some("macos") =>
+            {
+                Self::VerifiedLocal
+            }
+            AppServerTarget::Embedded | AppServerTarget::LocalDaemon { .. } => {
+                Self::UnverifiedLocal
+            }
+            AppServerTarget::Cloud | AppServerTarget::Remote { .. } => Self::Standard,
+        }
+    }
 }
 
 impl ThreadParamsMode {
@@ -635,6 +671,7 @@ impl AppServerSession {
             task_tool_capabilities_dir: None,
             task_search_generation: Arc::new(AtomicU64::new(0)),
             remote_cwd_override: None,
+            native_plan_pages: NativePlanPages::Standard,
             thread_params_mode,
             model_provider_override: None,
             history_support: ThreadHistorySupport::Paginated,
@@ -715,6 +752,7 @@ impl AppServerSession {
         );
         view.request_id_namespace = Some(Uuid::new_v4());
         view.remote_cwd_override = self.remote_cwd_override.clone();
+        view.native_plan_pages = self.native_plan_pages;
         view.model_provider_override = self.model_provider_override.clone();
         view.history_support = self.history_support;
         view.thread_settings_update_supported = self.thread_settings_update_supported;
@@ -838,6 +876,26 @@ impl AppServerSession {
             self.thread_params_mode,
             ThreadParamsMode::Remote | ThreadParamsMode::Cloud
         )
+    }
+
+    pub(crate) fn enroll_local_plan_pages(
+        &mut self,
+        target: &crate::AppServerTarget,
+        implicit_connection: bool,
+    ) {
+        let verified_daemon = matches!(self.connection_owner.as_ref(), Some(AppServerClient::Remote(client)) if client.verified_local_daemon());
+        self.native_plan_pages = NativePlanPages::for_connection(
+            cfg!(target_os = "macos"),
+            implicit_connection,
+            target,
+            self.uses_embedded_app_server(),
+            verified_daemon,
+            self.app_server_platform_os(),
+        );
+    }
+
+    pub(crate) fn native_plan_pages(&self) -> NativePlanPages {
+        self.native_plan_pages
     }
 
     pub(crate) fn uses_embedded_app_server(&self) -> bool {
@@ -1904,6 +1962,19 @@ impl AppServerSession {
             params.collaboration_mode = collaboration_mode;
         } else if let Some(selection) = cloud_selection {
             selection.apply(&mut params);
+        }
+        if self.native_plan_pages == NativePlanPages::VerifiedLocal {
+            params
+                .additional_context
+                .get_or_insert_with(Default::default)
+                .insert(
+                    codex_protocol::turn_input::NATIVE_PLAN_PAGE_CONTEXT_KEY.to_owned(),
+                    codex_app_server_protocol::AdditionalContextEntry {
+                        kind: codex_app_server_protocol::AdditionalContextKind::Application,
+                        value: "1".to_owned(),
+                        name: None,
+                    },
+                );
         }
         let request_id = self.next_request_id();
         self.request_handle
@@ -3231,12 +3302,117 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    #[test]
+    fn native_plan_pages_enroll_only_implicit_verified_mac_sessions() {
+        use crate::AppServerTarget;
+        use NativePlanPages::*;
+        let endpoint = codex_app_server_client::RemoteAppServerEndpoint::UnixSocket {
+            socket_path: AbsolutePathBuf::from_absolute_path(
+                std::env::temp_dir().join("plan-test.sock"),
+            )
+            .unwrap(),
+        };
+        let daemon = AppServerTarget::LocalDaemon {
+            endpoint: endpoint.clone(),
+            allow_embedded_fallback: false,
+        };
+        let remote = AppServerTarget::Remote { endpoint };
+        for (target, macos, implicit, embedded, verified, os, expected) in [
+            (
+                &AppServerTarget::Embedded,
+                true,
+                true,
+                true,
+                false,
+                None,
+                VerifiedLocal,
+            ),
+            (
+                &daemon,
+                true,
+                true,
+                false,
+                true,
+                Some("macos"),
+                VerifiedLocal,
+            ),
+            (
+                &daemon,
+                true,
+                true,
+                false,
+                false,
+                Some("macos"),
+                UnverifiedLocal,
+            ),
+            (&daemon, true, true, false, true, None, UnverifiedLocal),
+            (
+                &daemon,
+                true,
+                true,
+                false,
+                true,
+                Some("linux"),
+                UnverifiedLocal,
+            ),
+            (&daemon, true, false, false, true, Some("macos"), Standard),
+            (&remote, true, false, false, true, Some("macos"), Standard),
+            (
+                &AppServerTarget::Cloud,
+                true,
+                true,
+                false,
+                false,
+                None,
+                Standard,
+            ),
+            (
+                &AppServerTarget::Embedded,
+                false,
+                true,
+                true,
+                false,
+                None,
+                Standard,
+            ),
+            (&daemon, false, true, false, true, Some("windows"), Standard),
+        ] {
+            assert_eq!(
+                NativePlanPages::for_connection(macos, implicit, target, embedded, verified, os),
+                expected
+            );
+        }
+    }
+
     async fn build_config(temp_dir: &TempDir) -> Config {
         ConfigBuilder::default()
             .codex_home(temp_dir.path().to_path_buf())
             .build()
             .await
             .expect("config should build")
+    }
+
+    #[test]
+    fn native_plan_pages_are_preserved_by_request_and_attachment_views() {
+        let (client, _commands, _events) =
+            codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+        let mut session = AppServerSession::new(
+            crate::backend_id::BackendId::new(),
+            AppServerClient::Cloud(client),
+            ThreadParamsMode::Cloud,
+        );
+        for scope in [
+            NativePlanPages::VerifiedLocal,
+            NativePlanPages::UnverifiedLocal,
+            NativePlanPages::Standard,
+        ] {
+            session.native_plan_pages = scope;
+            assert_eq!(session.request_view().native_plan_pages(), scope);
+            assert_eq!(
+                session.attachment_view(ThreadId::new()).native_plan_pages(),
+                scope
+            );
+        }
     }
 
     #[test]

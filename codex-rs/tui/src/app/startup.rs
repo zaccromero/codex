@@ -625,6 +625,7 @@ impl App {
                     }
                 };
                 let init = crate::chatwidget::ChatWidgetInit {
+                    native_plan_pages: app_server.native_plan_pages(),
                     local_settings: local_settings.clone(),
                     config: config.clone(),
                     frame_requester: tui.frame_requester(),
@@ -778,6 +779,7 @@ impl App {
                     }
                 };
                 let init = crate::chatwidget::ChatWidgetInit {
+                    native_plan_pages: app_server.native_plan_pages(),
                     local_settings: local_settings.clone(),
                     config: config.clone(),
                     frame_requester: tui.frame_requester(),
@@ -890,6 +892,7 @@ impl App {
                     }
                 }
                 let init = crate::chatwidget::ChatWidgetInit {
+                    native_plan_pages: app_server.native_plan_pages(),
                     local_settings: local_settings.clone(),
                     config: config.clone(),
                     frame_requester: tui.frame_requester(),

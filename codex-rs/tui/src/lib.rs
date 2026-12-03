@@ -529,10 +529,8 @@ pub fn remote_addr_supports_auth_token(endpoint: &RemoteAppServerEndpoint) -> bo
     }
 }
 
-async fn connect_remote_app_server(
-    endpoint: RemoteAppServerEndpoint,
-) -> color_eyre::Result<AppServerClient> {
-    let app_server = RemoteAppServerClient::connect(RemoteAppServerConnectArgs {
+fn remote_app_server_connect_args(endpoint: RemoteAppServerEndpoint) -> RemoteAppServerConnectArgs {
+    RemoteAppServerConnectArgs {
         required_human_approval: true,
         endpoint,
         client_name: "codex-tui".to_string(),
@@ -541,9 +539,15 @@ async fn connect_remote_app_server(
         mcp_server_openai_form_elicitation: false,
         opt_out_notification_methods: Vec::new(),
         channel_capacity: DEFAULT_IN_PROCESS_CHANNEL_CAPACITY,
-    })
-    .await
-    .wrap_err("failed to connect to remote app server")?;
+    }
+}
+
+async fn connect_remote_app_server(
+    endpoint: RemoteAppServerEndpoint,
+) -> color_eyre::Result<AppServerClient> {
+    let app_server = RemoteAppServerClient::connect(remote_app_server_connect_args(endpoint))
+        .await
+        .wrap_err("failed to connect to remote app server")?;
     Ok(AppServerClient::Remote(app_server))
 }
 
@@ -1243,6 +1247,7 @@ async fn run_ratatui_app(
     loader_overrides: LoaderOverrides,
     strict_config: bool,
     mut app_server_target: AppServerTarget,
+    implicit_connection: bool,
     remote_cwd_override: Option<PathBuf>,
     initial_config: Config,
     manually_selected_oss_provider: Option<String>,
@@ -2332,6 +2337,7 @@ async fn run_ratatui_app(
         Ok(StartupHooksReviewOutcome::OpenHooksBrowser(data)) => Some(data),
     };
 
+    app_server.enroll_local_plan_pages(&app_server_target, implicit_connection);
     let mut initial_backends = app::backend_sessions::InitialBackendSessions::singleton(app_server);
     if cfg!(any(target_os = "macos", target_os = "linux"))
         && config.features.enabled(Feature::TuiMultiBackend)

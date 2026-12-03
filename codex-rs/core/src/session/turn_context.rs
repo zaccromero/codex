@@ -334,6 +334,7 @@ impl std::fmt::Debug for TurnEnvironment {
 /// Request options for one turn, separate from persistent thread settings.
 #[derive(Default)]
 pub(crate) struct NewTurnContextOptions {
+    pub(crate) native_plan_pages: bool,
     pub(crate) direct_only_tool_namespaces: Option<Vec<String>>,
     pub(crate) final_output_json_schema: Option<Value>,
     pub(crate) prompt_cache_ttl: Option<crate::PromptCacheTtl>,
@@ -386,6 +387,7 @@ pub struct TurnContext {
     pub(crate) current_date: Option<String>,
     pub(crate) timezone: Option<String>,
     pub(crate) app_server_client_name: Option<String>,
+    pub(crate) native_plan_pages: bool,
     pub(crate) developer_instructions: Option<String>,
     pub(crate) multi_agent_version: MultiAgentVersion,
     pub(crate) network: Option<NetworkProxy>,
@@ -476,6 +478,7 @@ impl TurnContext {
             current_date: self.current_date.clone(),
             timezone: self.timezone.clone(),
             app_server_client_name: self.app_server_client_name.clone(),
+            native_plan_pages: false,
             developer_instructions: None,
             multi_agent_version: MultiAgentVersion::Disabled,
             network: self.network.clone(),
@@ -914,6 +917,7 @@ impl TurnContext {
             current_date: self.current_date.clone(),
             timezone: self.timezone.clone(),
             app_server_client_name: self.app_server_client_name.clone(),
+            native_plan_pages: self.native_plan_pages,
             developer_instructions: self.developer_instructions.clone(),
             multi_agent_version: self.multi_agent_version,
             network: self.network.clone(),
@@ -1184,6 +1188,7 @@ impl Session {
             current_date: Some(current_date),
             timezone: Some(timezone),
             app_server_client_name: session_configuration.app_server_client_name.clone(),
+            native_plan_pages: false,
             developer_instructions: session_configuration.developer_instructions.clone(),
             multi_agent_version,
             network,
@@ -1483,6 +1488,7 @@ impl Session {
         );
         turn_context.realtime_active = self.conversation.running_state().await.is_some();
 
+        turn_context.native_plan_pages = options.native_plan_pages;
         turn_context.final_output_json_schema = options.final_output_json_schema;
         turn_context.prompt_cache_ttl = options.prompt_cache_ttl;
         turn_context.cyber_access_program =

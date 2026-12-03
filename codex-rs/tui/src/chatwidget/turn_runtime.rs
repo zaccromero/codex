@@ -277,10 +277,17 @@ impl ChatWidget {
             return;
         }
 
-        self.start_plan_review();
+        use crate::app_server_session::NativePlanPages;
+        match self.native_plan_pages {
+            NativePlanPages::VerifiedLocal => self.start_plan_review(),
+            NativePlanPages::UnverifiedLocal => {
+                self.hold_plan("the selected local daemon could not be verified")
+            }
+            NativePlanPages::Standard => self.open_plan_implementation_prompt(None),
+        }
     }
 
-    pub(super) fn open_plan_implementation_prompt(&mut self, review_id: uuid::Uuid) {
+    pub(super) fn open_plan_implementation_prompt(&mut self, review_id: Option<uuid::Uuid>) {
         let default_mask = collaboration_modes::default_mode_mask(self.model_catalog.as_ref());
         let context_usage_label = self.plan_implementation_context_usage_label();
 

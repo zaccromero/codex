@@ -837,6 +837,7 @@ impl App {
         initial_user_message: Option<crate::chatwidget::UserMessage>,
     ) -> crate::chatwidget::ChatWidgetInit {
         crate::chatwidget::ChatWidgetInit {
+            native_plan_pages: self.chat_widget.native_plan_pages,
             local_settings: self.local_settings.clone(),
             config: cfg,
             frame_requester: tui.frame_requester(),

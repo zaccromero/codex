@@ -20,7 +20,7 @@ pub(super) const PLAN_IMPLEMENTATION_NO_APPROVED_PLAN: &str = "No approved plan 
 /// or `123K used`. This module only decides where that label belongs in the
 /// decision copy so action wiring stays separate from token accounting.
 pub(super) fn selection_view_params(
-    review_id: uuid::Uuid,
+    review_id: Option<uuid::Uuid>,
     default_mask: Option<CollaborationModeMask>,
     plan_markdown: Option<&str>,
     clear_context_usage_label: Option<&str>,
@@ -28,12 +28,18 @@ pub(super) fn selection_view_params(
     use super::plan_review_gate::Choice;
     use super::plan_review_gate::Event;
     let (implement_actions, implement_disabled_reason) = match &default_mask {
-        Some(_) => {
+        Some(mask) => {
+            let mask = mask.clone();
             let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
-                tx.send(AppEvent::PlanReview(Event::Select(
-                    review_id,
-                    Choice::Current,
-                )));
+                if let Some(id) = review_id {
+                    tx.send(AppEvent::PlanReview(Event::Select(id, Choice::Current)));
+                } else {
+                    tx.send(AppEvent::FollowTranscript);
+                    tx.send(AppEvent::SubmitUserMessageWithMode {
+                        text: PLAN_IMPLEMENTATION_CODING_MESSAGE.to_owned(),
+                        collaboration_mode: mask.clone(),
+                    });
+                }
             })];
             (actions, None)
         }
@@ -50,11 +56,13 @@ pub(super) fn selection_view_params(
             Some(PLAN_IMPLEMENTATION_DEFAULT_UNAVAILABLE.to_string()),
         ),
         (Some(_), Some(plan_markdown)) if !plan_markdown.trim().is_empty() => {
+            let plan = plan_markdown.to_owned();
             let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
-                tx.send(AppEvent::PlanReview(Event::Select(
-                    review_id,
-                    Choice::Fresh,
-                )));
+                if let Some(id) = review_id {
+                    tx.send(AppEvent::PlanReview(Event::Select(id, Choice::Fresh)));
+                } else {
+                    tx.send(AppEvent::ImplementPlanInFreshSession { plan: plan.clone() });
+                }
             })];
             (actions, None)
         }
@@ -72,7 +80,7 @@ pub(super) fn selection_view_params(
     SelectionViewParams {
         title: Some(PLAN_IMPLEMENTATION_TITLE.to_string()),
         subtitle: None,
-        view_id: Some(super::plan_review_gate::VIEW_ID),
+        view_id: review_id.map(|_| super::plan_review_gate::VIEW_ID),
         footer_hint: Some(standard_popup_hint_line()),
         items: vec![
             SelectionItem {

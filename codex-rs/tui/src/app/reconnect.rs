@@ -354,6 +354,10 @@ impl App {
         app_server: &AppServerSession,
         search_dir: PathBuf,
     ) {
+        if self.chat_widget.native_plan_pages != app_server.native_plan_pages() {
+            self.chat_widget.invalidate_plan_review();
+        }
+        self.chat_widget.native_plan_pages = app_server.native_plan_pages();
         self.chat_widget.snapshot_local_images = self.app_server_target.uses_remote_workspace();
         self.chat_widget.thread_settings_owner = app_server.thread_params_mode().settings_owner();
         self.chat_widget.pending_cloud_turn_settings = app_server.pending_cloud_turn_settings();
@@ -433,6 +437,10 @@ impl App {
         self.last_subagent_backfill_attempt = None;
         self.rate_limit_refresh_state.invalidate_recovery();
         session.worktree_source_config_builder = app_server.worktree_source_config_builder.clone();
+        session.enroll_local_plan_pages(
+            &self.app_server_target,
+            app_server.native_plan_pages() != crate::app_server_session::NativePlanPages::Standard,
+        );
         session.inherit_task_tool_capabilities(app_server);
         *app_server = session;
         #[cfg(any(target_os = "windows", test))]

@@ -571,13 +571,21 @@ impl App {
                 self.apply_raw_output_mode(tui, enabled, /*notify*/ false);
             }
             AppEvent::PlanReview(event) => {
-                if let Some(plan) = self.chat_widget.process_plan_review(event, app_server.request_handle()) {
+                if app_server.native_plan_pages() == crate::app_server_session::NativePlanPages::VerifiedLocal
+                    && self.chat_widget.native_plan_pages == crate::app_server_session::NativePlanPages::VerifiedLocal
+                    && let Some(plan) = self.chat_widget.process_plan_review(event, app_server.request_handle()) {
                     crate::boxed_future!(self.implement_plan_in_fresh_session(tui, app_server, plan)).await?;
                 }
             }
-            #[cfg(test)]
+            AppEvent::SubmitUserMessageWithMode { text, collaboration_mode } => {
+                if self.chat_widget.native_plan_pages == crate::app_server_session::NativePlanPages::Standard && app_server.native_plan_pages() == crate::app_server_session::NativePlanPages::Standard {
+                    self.chat_widget.submit_user_message_with_mode(text, collaboration_mode);
+                }
+            }
             AppEvent::ImplementPlanInFreshSession { plan } => {
-                crate::boxed_future!(self.implement_plan_in_fresh_session(tui, app_server, plan)).await?;
+                if self.chat_widget.native_plan_pages == crate::app_server_session::NativePlanPages::Standard && app_server.native_plan_pages() == crate::app_server_session::NativePlanPages::Standard {
+                    crate::boxed_future!(self.implement_plan_in_fresh_session(tui, app_server, plan)).await?;
+                }
             }
             AppEvent::OpenResumePicker => {
                 self.pending_open_resume_picker = true;

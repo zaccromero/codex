@@ -298,7 +298,7 @@ impl Gate {
 }
 
 impl ChatWidget {
-    pub(super) fn invalidate_plan_review(&mut self) {
+    pub(crate) fn invalidate_plan_review(&mut self) {
         self.plan_review_gate.candidate = None;
         self.bottom_pane.dismiss_view_by_id(VIEW_ID);
         if matches!(self.pending_notification, Some(Notification::PlanModePrompt { ref title }) if title == PLAN_IMPLEMENTATION_TITLE)
@@ -335,6 +335,9 @@ impl ChatWidget {
     }
 
     pub(super) fn observe_plan_user_text(&mut self, text: &str, turn: Option<&str>) {
+        if self.native_plan_pages != crate::app_server_session::NativePlanPages::VerifiedLocal {
+            return;
+        }
         self.invalidate_plan_review();
         // Native correction text includes untrusted reviewer descriptions. Only owner input may
         // designate a replacement target. This marker is preserved through history replay.
@@ -505,6 +508,9 @@ impl ChatWidget {
     }
 
     pub(super) fn observe_plan_page_tool(&mut self, item: &ThreadItemPayload, turn: &str) {
+        if self.native_plan_pages != crate::app_server_session::NativePlanPages::VerifiedLocal {
+            return;
+        }
         let ThreadItemPayload::McpToolCall {
             server,
             tool,
@@ -716,7 +722,7 @@ impl ChatWidget {
         self.submit_user_message_with_mode(instruction, mask);
     }
 
-    fn hold_plan(&mut self, reason: &str) {
+    pub(super) fn hold_plan(&mut self, reason: &str) {
         self.invalidate_plan_review();
         self.add_info_message(
             format!(
@@ -889,7 +895,7 @@ impl ChatWidget {
                         self.plan_review_gate.candidate.as_mut()?.stage = Stage::Visible(receipt);
                         if kind == Check::Display {
                             self.add_info_message(cleared, None);
-                            self.open_plan_implementation_prompt(id);
+                            self.open_plan_implementation_prompt(Some(id));
                         }
                         self.schedule_plan_poll(id);
                     }

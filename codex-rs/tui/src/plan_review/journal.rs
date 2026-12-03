@@ -359,7 +359,7 @@ mod tests {
         }
         let mut j = Journal::lock(home.path(), thread, p).unwrap();
         assert_eq!(j.interrupted(), Some((2, "next".into())));
-        assert_eq!(j.prior(), [a.clone()]);
+        assert_eq!(j.prior().as_slice(), std::slice::from_ref(&a));
         j.record(&new, std::slice::from_ref(&b)).unwrap();
         assert_eq!(j.prior(), [a, b.clone()]);
         j.finalize(std::slice::from_ref(&b)).unwrap();

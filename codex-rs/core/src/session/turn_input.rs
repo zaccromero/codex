@@ -151,6 +151,7 @@ impl PreparedTurnInputSettings {
         kind: TurnStartKind,
     ) -> CodexResult<Option<Arc<TurnContext>>> {
         let TurnStartOptions {
+            native_plan_pages,
             turn_trigger,
             final_output_json_schema,
             direct_only_tool_namespaces,
@@ -177,6 +178,7 @@ impl PreparedTurnInputSettings {
         updates.service_tier_for_turn = service_tier;
 
         let options = NewTurnContextOptions {
+            native_plan_pages,
             direct_only_tool_namespaces,
             final_output_json_schema,
             prompt_cache_ttl,

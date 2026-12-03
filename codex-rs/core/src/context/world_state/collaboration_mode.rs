@@ -30,7 +30,7 @@ impl CollaborationModeState {
         messages: ResolvedCollaborationModeMessages<'_>,
         update_plan_enabled: bool,
         custom_model_catalog: bool,
-        app_server_client_name: Option<&str>,
+        native_plan_pages: bool,
         custom_catalog_url: bool,
     ) -> Self {
         let catalog_instructions = match collaboration_mode.mode {
@@ -71,7 +71,7 @@ impl CollaborationModeState {
         // resolved instructions so the native picker and the model agree on what
         // constitutes authoring the draft. Explicit custom prompts keep their policy.
         if collaboration_mode.mode == ModeKind::Plan
-            && app_server_client_name == Some("codex-tui")
+            && native_plan_pages
             && !custom_model_catalog
             && !custom_catalog_url
             && collaboration_mode

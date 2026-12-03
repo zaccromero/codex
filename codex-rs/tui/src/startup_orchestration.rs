@@ -1007,6 +1007,7 @@ pub(super) async fn run_main_inner(
         loader_overrides,
         strict_config,
         app_server_target,
+        implicit_connection,
         remote_cwd_override,
         config,
         manually_selected_oss_provider,

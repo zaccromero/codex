@@ -532,6 +532,7 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_implementation_reads_approved_plan_file_in_fresh_session() -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    app.chat_widget.native_plan_pages = crate::app_server_session::NativePlanPages::Standard;
     // Match the canonical CODEX_HOME used at launch.
     app.config.codex_home = app.config.codex_home.canonicalize()?;
     let model = responses::start_mock_server().await;
@@ -651,6 +652,7 @@ async fn assert_plan_implementation_with_unavailable_attachment(
     oversized: bool,
 ) -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    app.chat_widget.native_plan_pages = crate::app_server_session::NativePlanPages::Standard;
     let model = responses::start_mock_server().await;
     let response = responses::mount_sse_once(&model, responses::sse_completed("implemented")).await;
     let attachments = app.config.codex_home.join("attachments");

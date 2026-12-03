@@ -87,7 +87,7 @@ async fn plan_draft_footer_snapshot() {
 async fn plan_implementation_popup_snapshot() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
     chat.on_plan_item_completed("- Step 1\n- Step 2\n".to_string());
-    chat.open_plan_implementation_prompt(uuid::Uuid::nil());
+    chat.open_plan_implementation_prompt(Some(uuid::Uuid::nil()));
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert_chatwidget_snapshot!("plan_implementation_popup", popup);
@@ -100,7 +100,7 @@ async fn plan_implementation_popup_context_usage_snapshot() {
         /*total_tokens*/ 90_000, /*context_window*/ 100_000,
     )));
     chat.on_plan_item_completed("- Step 1\n- Step 2\n".to_string());
-    chat.open_plan_implementation_prompt(uuid::Uuid::nil());
+    chat.open_plan_implementation_prompt(Some(uuid::Uuid::nil()));
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert_chatwidget_snapshot!("plan_implementation_popup_context_usage", popup);
@@ -109,7 +109,7 @@ async fn plan_implementation_popup_context_usage_snapshot() {
 #[tokio::test]
 async fn plan_implementation_popup_yes_emits_submit_message_event() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
-    chat.open_plan_implementation_prompt(uuid::Uuid::nil());
+    chat.open_plan_implementation_prompt(Some(uuid::Uuid::nil()));
 
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
 
@@ -122,7 +122,7 @@ async fn plan_implementation_popup_clear_context_emits_clear_submit_event() {
     let plan_markdown = "- Step 1\n- Step 2\n";
     chat.on_plan_item_completed(plan_markdown.to_string());
     let _ = drain_insert_history(&mut rx);
-    chat.open_plan_implementation_prompt(uuid::Uuid::nil());
+    chat.open_plan_implementation_prompt(Some(uuid::Uuid::nil()));
 
     chat.handle_key_event(KeyEvent::from(KeyCode::Down));
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
@@ -138,7 +138,7 @@ async fn plan_implementation_clear_context_requires_default_mode_and_plan() {
         .expect("expected default collaboration mode");
 
     let params = plan_implementation::selection_view_params(
-        uuid::Uuid::nil(),
+        Some(uuid::Uuid::nil()),
         /*default_mask*/ None,
         Some("- Step\n"),
         /*clear_context_usage_label*/ None,
@@ -149,7 +149,7 @@ async fn plan_implementation_clear_context_requires_default_mode_and_plan() {
     );
 
     let params = plan_implementation::selection_view_params(
-        uuid::Uuid::nil(),
+        Some(uuid::Uuid::nil()),
         Some(default_mask.clone()),
         /*plan_markdown*/ None,
         /*clear_context_usage_label*/ None,
@@ -160,7 +160,7 @@ async fn plan_implementation_clear_context_requires_default_mode_and_plan() {
     );
 
     let params = plan_implementation::selection_view_params(
-        uuid::Uuid::nil(),
+        Some(uuid::Uuid::nil()),
         Some(default_mask.clone()),
         Some("  \n"),
         /*clear_context_usage_label*/ None,
@@ -171,7 +171,7 @@ async fn plan_implementation_clear_context_requires_default_mode_and_plan() {
     );
 
     let params = plan_implementation::selection_view_params(
-        uuid::Uuid::nil(),
+        Some(uuid::Uuid::nil()),
         Some(default_mask.clone()),
         Some("- Step\n"),
         /*clear_context_usage_label*/ None,
@@ -185,7 +185,7 @@ async fn plan_implementation_clear_context_requires_default_mode_and_plan() {
     );
 
     let params = plan_implementation::selection_view_params(
-        uuid::Uuid::nil(),
+        Some(uuid::Uuid::nil()),
         Some(default_mask),
         Some("- Step\n"),
         Some("89% used"),
@@ -506,7 +506,7 @@ async fn open_plan_implementation_prompt_sets_pending_notification() {
     chat.local_settings.tui.notification_settings.notifications =
         Notifications::Custom(vec!["plan-mode-prompt".to_string()]);
 
-    chat.open_plan_implementation_prompt(uuid::Uuid::nil());
+    chat.open_plan_implementation_prompt(Some(uuid::Uuid::nil()));
 
     assert_matches!(
         chat.pending_notification,
@@ -532,7 +532,7 @@ async fn open_plan_reasoning_scope_prompt_sets_pending_notification() {
 async fn agent_turn_complete_does_not_override_pending_plan_mode_prompt_notification() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
 
-    chat.open_plan_implementation_prompt(uuid::Uuid::nil());
+    chat.open_plan_implementation_prompt(Some(uuid::Uuid::nil()));
     chat.notify(Notification::AgentTurnComplete {
         response: "done".to_string(),
     });
@@ -1603,6 +1603,7 @@ async fn make_startup_chat_with_cli_overrides(
     let resolved_model = get_model_offline_for_tests(cfg.model.as_deref());
     let session_telemetry = test_session_telemetry(&cfg, resolved_model.as_str());
     let init = ChatWidgetInit {
+        native_plan_pages: crate::app_server_session::NativePlanPages::VerifiedLocal,
         requires_openai_auth: true,
         local_settings: crate::local_settings::LocalSettings::from(&cfg),
         config: cfg.clone(),
@@ -2493,4 +2494,59 @@ async fn native_plan_card_holds_conflicting_designators_even_with_an_existing_bi
             );
         }
     }
+}
+
+#[tokio::test]
+async fn standard_plan_card_offers_both_implementation_paths_without_local_review() {
+    use crate::app_server_session::NativePlanPages;
+    for fresh in [false, true] {
+        let (mut chat, mut events, _ops) = page_review_widget().await;
+        chat.native_plan_pages = NativePlanPages::Standard;
+        begin_review_turn(&mut chat, "off-scope", REVISED_PLAN);
+        assert!(review_card_shown(&chat));
+        if fresh {
+            chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+        }
+        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        let mut accepted = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                AppEvent::PlanReview(_) => panic!("off-scope backend submitted a native review"),
+                AppEvent::ImplementPlanInFreshSession { plan } => {
+                    assert!(fresh);
+                    assert_eq!(plan, REVISED_PLAN);
+                    accepted = true;
+                }
+                AppEvent::SubmitUserMessageWithMode {
+                    text,
+                    collaboration_mode,
+                } => {
+                    assert!(!fresh);
+                    assert_eq!(collaboration_mode.mode, Some(ModeKind::Default));
+                    assert_eq!(
+                        text,
+                        plan_implementation::PLAN_IMPLEMENTATION_CODING_MESSAGE
+                    );
+                    accepted = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            accepted,
+            "the ordinary picker submitted the selected choice"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unverified_local_daemon_holds_card_without_reviewer_submission() {
+    let (mut chat, mut events, _ops) = page_review_widget().await;
+    chat.native_plan_pages = crate::app_server_session::NativePlanPages::UnverifiedLocal;
+    begin_review_turn(&mut chat, "local-daemon", REVISED_PLAN);
+    assert!(!review_card_shown(&chat));
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::PlanReview(_)))
+    );
 }

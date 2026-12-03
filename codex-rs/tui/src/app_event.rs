@@ -779,9 +779,14 @@ pub(crate) enum AppEvent {
     },
 
     /// Start a fresh session with a reference to the approved plan file.
-    #[cfg(test)]
     ImplementPlanInFreshSession {
         plan: String,
+    },
+
+    /// Submit the original implementation action on an upstream picker.
+    SubmitUserMessageWithMode {
+        text: String,
+        collaboration_mode: codex_protocol::config_types::CollaborationModeMask,
     },
 
     /// Native Socrates task, receipt validation, and receipt-bound selection.

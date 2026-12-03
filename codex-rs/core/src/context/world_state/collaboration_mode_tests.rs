@@ -52,7 +52,7 @@ fn instruction_updates_are_applied_once_in_retained_history() {
             ResolvedModelMessages::bundled().collaboration_modes(),
             /*update_plan_enabled*/ true,
             /*custom_model_catalog*/ false,
-            /*app_server_client_name*/ None,
+            /*native_plan_pages*/ false,
             /*custom_catalog_url*/ false,
         ));
         let expected: ResponseItem = ContextualUserFragment::into(CollaborationModeInstructions {
@@ -107,7 +107,7 @@ fn catalog_collaboration_messages_select_mode_variant() {
                 messages,
                 /*update_plan_enabled*/ true,
                 /*custom_model_catalog*/ false,
-                /*app_server_client_name*/ None,
+                /*native_plan_pages*/ false,
                 /*custom_catalog_url*/ false,
             );
 
@@ -120,9 +120,9 @@ fn catalog_collaboration_messages_select_mode_variant() {
 fn authorized_plan_page_authoring_reaches_only_native_plan_instructions() {
     let bundled = ResolvedModelMessages::bundled().collaboration_modes();
     let clause = include_str!("../../../assets/agent/tui_plan_page.md").trim_end();
-    for (client, mode, catalog, custom, settings, expected, appends) in [
+    for (enrolled, mode, catalog, custom, settings, expected, appends) in [
         (
-            Some("codex-tui"),
+            true,
             ModeKind::Plan,
             Some("Hosted plan policy"),
             false,
@@ -131,7 +131,7 @@ fn authorized_plan_page_authoring_reaches_only_native_plan_instructions() {
             true,
         ),
         (
-            Some("codex-tui"),
+            true,
             ModeKind::Plan,
             None,
             false,
@@ -140,7 +140,7 @@ fn authorized_plan_page_authoring_reaches_only_native_plan_instructions() {
             true,
         ),
         (
-            Some("codex-tui"),
+            true,
             ModeKind::Plan,
             Some("Hosted plan policy"),
             false,
@@ -149,7 +149,7 @@ fn authorized_plan_page_authoring_reaches_only_native_plan_instructions() {
             false,
         ),
         (
-            Some("codex-tui"),
+            true,
             ModeKind::Plan,
             Some("Hosted plan policy"),
             false,
@@ -158,7 +158,7 @@ fn authorized_plan_page_authoring_reaches_only_native_plan_instructions() {
             true,
         ),
         (
-            Some("another-client"),
+            false,
             ModeKind::Plan,
             Some("Other plan"),
             false,
@@ -167,7 +167,7 @@ fn authorized_plan_page_authoring_reaches_only_native_plan_instructions() {
             false,
         ),
         (
-            None,
+            false,
             ModeKind::Plan,
             Some("Other plan"),
             false,
@@ -176,7 +176,7 @@ fn authorized_plan_page_authoring_reaches_only_native_plan_instructions() {
             false,
         ),
         (
-            Some("codex-tui"),
+            true,
             ModeKind::Default,
             None,
             false,
@@ -185,7 +185,7 @@ fn authorized_plan_page_authoring_reaches_only_native_plan_instructions() {
             false,
         ),
         (
-            Some("codex-tui"),
+            true,
             ModeKind::Plan,
             Some("Custom plan"),
             true,
@@ -193,17 +193,9 @@ fn authorized_plan_page_authoring_reaches_only_native_plan_instructions() {
             "Custom plan",
             false,
         ),
+        (true, ModeKind::Plan, Some(""), false, None, "", false),
         (
-            Some("codex-tui"),
-            ModeKind::Plan,
-            Some(""),
-            false,
-            None,
-            "",
-            false,
-        ),
-        (
-            Some("codex-tui"),
+            true,
             ModeKind::Plan,
             None,
             false,
@@ -223,7 +215,7 @@ fn authorized_plan_page_authoring_reaches_only_native_plan_instructions() {
             messages,
             true,
             custom,
-            client,
+            enrolled,
             /*custom_catalog_url*/ false,
         );
         let rendered = state
@@ -255,7 +247,7 @@ fn configured_provider_catalog_url_keeps_its_own_plan_policy() {
         messages,
         true,
         false,
-        Some("codex-tui"),
+        true,
         true,
     );
     assert_eq!(
@@ -275,7 +267,7 @@ fn empty_catalog_collaboration_message_suppresses_legacy_instructions() {
         messages,
         /*update_plan_enabled*/ true,
         /*custom_model_catalog*/ false,
-        /*app_server_client_name*/ None,
+        /*native_plan_pages*/ false,
         /*custom_catalog_url*/ false,
     );
 
@@ -302,7 +294,7 @@ fn missing_catalog_collaboration_message_uses_legacy_instructions() {
             messages,
             /*update_plan_enabled*/ true,
             /*custom_model_catalog*/ false,
-            /*app_server_client_name*/ None,
+            /*native_plan_pages*/ false,
             /*custom_catalog_url*/ false,
         );
         assert_eq!(
@@ -328,7 +320,7 @@ fn legacy_collaboration_mode_snapshots_refresh_catalog_messages_once() {
                 messages,
                 /*update_plan_enabled*/ true,
                 /*custom_model_catalog*/ false,
-                /*app_server_client_name*/ None,
+                /*native_plan_pages*/ false,
                 /*custom_catalog_url*/ false,
             );
 
@@ -375,7 +367,7 @@ fn collaboration_mode_state(mode: ModeKind, instructions: &str) -> Collaboration
         ResolvedModelMessages::bundled().collaboration_modes(),
         /*update_plan_enabled*/ true,
         /*custom_model_catalog*/ false,
-        /*app_server_client_name*/ None,
+        /*native_plan_pages*/ false,
         /*custom_catalog_url*/ false,
     )
 }
