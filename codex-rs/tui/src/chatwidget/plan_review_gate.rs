@@ -34,10 +34,14 @@ fn words(text: &str) -> String {
 }
 
 fn requests_new_page(text: &str) -> bool {
-    static CREATE: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
-        regex_lite::Regex::new(r"\b(?:create|make|start) (?:me )?(?:(?:a|the) )?(?:new )?(?:private )?(?:plan )?page\b").unwrap()
-    });
-    CREATE.is_match(&words(text))
+    static CREATE: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
+        || {
+            regex_lite::Regex::new(r"\b(?:create|make|start) (?:me )?(?:(?:a|the) )?(?:new )?(?:private )?(?:plan )?page\b").ok()
+        },
+    );
+    CREATE
+        .as_ref()
+        .is_some_and(|pattern| pattern.is_match(&words(text)))
 }
 
 fn generic_page_creation(text: &str) -> bool {
@@ -50,12 +54,13 @@ fn generic_page_creation(text: &str) -> bool {
 /// A Page read is a candidate only when its complete title is what the owner named.
 /// Unquoted prose without an explicit title delimiter cannot securely identify a Page.
 fn requested_title(request: &str) -> Option<String> {
-    static UNQUOTED: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
-        regex_lite::Regex::new(
-            r#"(?i)\bpage\s+(?:titled|named|called)\s+([^"“‘'\n.,;!?]+)[.!?]?\s*$"#,
-        )
-        .unwrap()
-    });
+    static UNQUOTED: std::sync::LazyLock<Option<regex_lite::Regex>> =
+        std::sync::LazyLock::new(|| {
+            regex_lite::Regex::new(
+                r#"(?i)\bpage\s+(?:titled|named|called)\s+([^"“‘'\n.,;!?]+)[.!?]?\s*$"#,
+            )
+            .ok()
+        });
     let mut span = None;
     let mut chars = request.char_indices().peekable();
     while let Some((start, opener)) = chars.next() {
@@ -109,6 +114,7 @@ fn requested_title(request: &str) -> Option<String> {
         return (designated && !title.is_empty()).then(|| title.to_owned());
     }
     UNQUOTED
+        .as_ref()?
         .captures(request)?
         .get(1)
         .map(|m| m.as_str().trim().to_owned())
@@ -348,15 +354,18 @@ impl ChatWidget {
             return;
         }
         let normalized = words(text);
-        static NO_DISCLOSURE: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(
-            || {
+        static NO_DISCLOSURE: std::sync::LazyLock<Option<regex_lite::Regex>> =
+            std::sync::LazyLock::new(|| {
                 regex_lite::Regex::new(
                     r"\b(?:do not|don t|must not|never|no|without) (?:send(?:ing)?|shar(?:e|ing)|upload(?:ing)?|submit(?:ting)?|us(?:e|ing)|contact(?:ing)?|ask(?:ing)?|call(?:ing)?|run(?:ning)?)\b.*\b(?:socrates|reviewer|external|externally|cloud|anyone|claude|grok|cursor)\b",
                 )
-                .unwrap()
-            },
-        );
-        let local_only = NO_DISCLOSURE.is_match(&normalized)
+                .ok()
+            });
+        let local_only = NO_DISCLOSURE
+            .as_ref()
+            .is_none_or(|pattern| pattern.is_match(&normalized))
+            || normalized.ends_with("no pages")
+            || normalized.ends_with("no page")
             || [
                 "local only",
                 "chat only",
@@ -368,6 +377,8 @@ impl ChatWidget {
                 "draft only in chat",
                 "no external",
                 "no cloud",
+                "do not use pages",
+                "don t use pages",
                 "do not send externally",
                 "don t send externally",
                 "without external review",
@@ -421,9 +432,7 @@ impl ChatWidget {
             "do not update the page",
         ]
         .iter()
-        .any(|phrase| normalized.contains(phrase))
-            || normalized == "no page"
-            || normalized == "no pages";
+        .any(|phrase| normalized.contains(phrase));
         if prohibits_writes || local_only {
             self.plan_review_gate.restrict_writes = true;
         } else if permits_creation
@@ -600,15 +609,10 @@ impl ChatWidget {
             self.hold_plan("the plan has no matching live turn");
             return;
         }
-        if self.plan_review_gate.target.page().is_none() {
+        let Some(page) = self.plan_review_gate.target.page() else {
             self.recover_plan_page(thread, &text);
             return;
-        }
-        let page = self
-            .plan_review_gate
-            .target
-            .page()
-            .expect("checked Page binding");
+        };
         match plan_review::load_rejections(self.config.codex_home.as_path(), thread, page) {
             Ok((findings, digests)) => {
                 for finding in findings {

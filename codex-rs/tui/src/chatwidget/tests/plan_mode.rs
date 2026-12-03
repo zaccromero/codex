@@ -2096,6 +2096,7 @@ async fn native_plan_card_honors_local_only_even_with_a_bound_page() {
         "keep this local",
         "no external review",
         "no cloud",
+        "Plan this in chat, no Pages.",
         "Do not send the plan to Socrates.",
         "Don't use an external reviewer.",
         "Review it without sharing this with anyone.",
