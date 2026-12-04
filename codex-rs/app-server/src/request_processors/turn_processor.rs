@@ -103,14 +103,8 @@ fn take_native_plan_page_enrollment(
     client: Option<&str>,
     context: &mut HashMap<String, AdditionalContextEntry>,
 ) -> bool {
-    use crate::transport::ConnectionOrigin;
     let marker = context.remove(codex_protocol::turn_input::NATIVE_PLAN_PAGE_CONTEXT_KEY);
-    macos
-        && matches!(
-            origin,
-            ConnectionOrigin::InProcess | ConnectionOrigin::LocalDaemonSocket
-        )
-        && client == Some("codex-tui")
+    crate::transport::native_plan_page_client(macos, origin, client)
         && marker.is_some_and(|entry| {
             entry.kind == AdditionalContextKind::Application
                 && entry.name.is_none()

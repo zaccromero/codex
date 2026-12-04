@@ -628,3 +628,29 @@ async fn to_connection_stdio_waits_instead_of_disconnecting_when_writer_queue_is
         }) if summary == "second"
     ));
 }
+
+#[test]
+fn native_plan_page_client_requires_matching_platform_transport_and_client() {
+    use super::ConnectionOrigin;
+    use super::native_plan_page_client;
+    for origin in [
+        ConnectionOrigin::InProcess,
+        ConnectionOrigin::LocalDaemonSocket,
+        ConnectionOrigin::Stdio,
+        ConnectionOrigin::WebSocket,
+        ConnectionOrigin::RemoteControl,
+    ] {
+        let local = matches!(
+            origin,
+            ConnectionOrigin::InProcess | ConnectionOrigin::LocalDaemonSocket
+        );
+        for macos in [true, false] {
+            for client in [Some("codex-tui"), Some("another-client"), None] {
+                assert_eq!(
+                    native_plan_page_client(macos, origin, client),
+                    local && macos && client == Some("codex-tui")
+                );
+            }
+        }
+    }
+}

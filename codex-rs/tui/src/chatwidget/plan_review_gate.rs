@@ -10,6 +10,8 @@ use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 pub(super) const VIEW_ID: &str = "plan-implementation";
+mod owner_history;
+
 const MAX_REVISIONS: usize = 5;
 const PAGE_RECOVERY_PREFIX: &str = "Native Plan Page binding is pending.";
 const PACKET_PREFIX: &str = "\nNative Socrates revision packet: ";
@@ -18,6 +20,8 @@ const CORRECTION_PREFIX: &str = "Revise this plan to address the independent Soc
 // This transcript record can only add review obligations. It never restores an approval.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct RevisionPacket {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cycle: Option<plan_review::ReviewCycle>,
     thread_id: ThreadId,
     page_id: Option<String>,
     prior: Vec<Finding>,
@@ -47,6 +51,7 @@ fn external_restriction(text: &str) -> ExternalRestriction {
     for sentence in text.split(['.', '!', '?', ';', ',', '\n']) {
         let normalized = words(sentence);
         for clause in normalized.split(" but ") {
+            let clause = clause.strip_suffix(" please").unwrap_or(clause);
             if !restricts_external_clause(clause) {
                 continue;
             }
@@ -68,6 +73,99 @@ fn external_restriction(text: &str) -> ExternalRestriction {
         }
     }
     scope
+}
+
+/// A named audience or destination is a constraint on the reviewer's capability.
+/// Its spelling cannot establish that a remote reviewer belongs to that audience.
+/// Recognize the operation on the draft, then allow only an expressly understood
+/// handling scope. No dictionary of companies, places or recipient names is involved.
+fn unresolved_draft_handling(clause: &str) -> bool {
+    if permits_external_review(clause)
+        || matches!(clause, "save the plan to pages" | "you may save to pages")
+    {
+        return false;
+    }
+    static UNSCOPED: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
+        || {
+            regex_lite::Regex::new(r"^(?:(?:(?:strictly |entirely )?(?:local|offline|private|confidential|internal)(?: (?:only|plan|review|draft|document))?)|(?:no|zero|never|without) (?:uploads?|downloads?|distribution|transfers?|transmissions?|publication|sharing|disclosures?)(?: at all)?)$").ok()
+        },
+    );
+    if UNSCOPED.as_ref().is_none_or(|p| p.is_match(clause)) {
+        return true;
+    }
+    static MATERIAL: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
+        || {
+            regex_lite::Regex::new(r"\b(?:draft|proposal|document|page|material|content|conversation|information|details|(?:my|our|the|this|that) (?:[a-z]+ ){0,2}(?:plan|review)|it|everything|nothing)\b|\b(?:send|share|move|save|store|keep|copy|upload|release|publish|review|process|handle) this\b|\bthis(?:$| (?:must|may|can|should|shall|stays|remains|is |to |from |with |inside |outside |beyond ))").ok()
+        },
+    );
+    static CAPABILITY: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
+        || {
+            let transfer = r"(?:leav(?:e|es|ing)|exit(?:s|ing)?|cross(?:es|ing)?|escap(?:e|es|ing)|circulat(?:e|es|ed|ing)|travel(?:s|ling)?|mov(?:e|es|ed|ing)|reach(?:es|ing)?|send|sent|share[ds]?|sharing|forward(?:ed|ing)?|pass(?:ed|ing)?|disclos(?:e|ed|ing)|distribut(?:e|ed|ing)|transmit(?:ted)?|transfer(?:red)?|releas(?:e|ed|ing)|expos(?:e|ed|ing)|hand(?:ed)? over)";
+            let audience = r"(?:audiences?|recipients?|distribution|circulation|disclosure|access(?:ible|ibility)?|visib(?:le|ility)|available|viewable|readable|eyes|entitled|authorized|permitted|privy)";
+            let read = r"(?:read|reads|reading|see|sees|seeing|inspect(?:s|ing)?|consult(?:ed|ing)?|view(?:ed|ing)?|receive[ds]?|receiving|review(?:ed|ing)?)";
+            let limit = r"(?:only|solely|exclusively|alone|nobody|no one|no other|none|never|no|not|cannot|can t|mustn t|must not|except|unless|restrict(?:ed)?|limit(?:ed)?|confine[ds]?|reserve[ds]?|bound(?:ed)?|remain[s]?|stay[s]?|belong[s]?|inside|outside|beyond|within)";
+            regex_lite::Regex::new(&format!(
+            r"\b(?:{transfer}|{audience})\b|\b(?:save|saving|store|storing|copy|copying)\b.*\b(?:anywhere|elsewhere|outside|beyond)\b|\b{limit}\b.*\b{read}\b|\b{read}\b.*\b{limit}\b|\b(?:get|give|grant|let|allow|permit)\b.*\b(?:access|view|read|see|receive|out of|only|alone)\b|\b(?:for|by|to|among) .+ (?:alone|only|exclusively)\b|\b(?:past|beyond|outside|out of)\b|\b(?:keep|kept|leave|stay[s]?|remain[s]?|belong[s]?|meant|intended|reserved|confined|limited|restricted)\b.*\b(?:in|to|for|inside|within|among|between|with|on|out|off|away|outside|beyond|under)\b"
+        )).ok()
+        },
+    );
+    static POLICY: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
+        || {
+            // Unknown predicates in an explicit rule about this material hold as well.
+            // In comparison, “the plan must describe X” governs its contents.
+            let subject = r"(?:(?:my|our|the|this|that) (?:[a-z]+ ){0,2}(?:plan|draft|proposal|document|page|review)|this|it)";
+            regex_lite::Regex::new(&format!(r"\b{subject} (?:must|may|might|shall|can|cannot|can t|should|is to|is not to|is only|is exclusively|is strictly|is solely) (.+)$")).ok()
+        },
+    );
+    static CONTENT: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
+        || {
+            regex_lite::Regex::new(r"^(?:(?:never|not|only|also|explicitly|clearly|still) )*(?:include|exclude|cover|address|contain|describe|explain|compare|identify|define|record|document|outline|list|mention|omit|account for|prioritize|specify|use markdown|be (?:concise|short|brief|detailed|clear|complete|numbered|actionable|testable))\b").ok()
+        },
+    );
+    static LOCAL_EDIT: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
+        || {
+            regex_lite::Regex::new(r"^(?:please )?(?:(?:read|review|inspect) (?:the|this|my|our) (?:existing )?(?:plan |saved )?(?:page|plan|draft|proposal)(?: read only)?|use socrates to review (?:the|this) (?:page|plan) without creating a (?:new )?(?:plan )?page(?: in the cloud)?|(?:move|keep) (?:the |this )?(?:section|heading|paragraph|bullet|step|test) .+ (?:above|below|before|after|in) .+)$").ok()
+        },
+    );
+    // A request to edit the document's contents is independent of its recipients.
+    // Scope such an exception to one conjunct; a second handling instruction still holds.
+    static EDIT_CONTENT: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
+        || {
+            regex_lite::Regex::new(r"^(?:(?:add|include|describe|explain|document|outline|list|cover|summarize|mention|remove) .+ (?:in|to|from) (?:this|the|my|our) (?:draft|page|plan|proposal)|(?:update|revise|edit) (?:the|this|my|our) (?:draft|page|plan|proposal) (?:to (?:describe|include|explain|cover|document|list|compare|outline)|with a section (?:on|about)) .+)$").ok()
+        },
+    );
+    let intro = clause.strip_prefix("please ").unwrap_or(clause);
+    let actual = intro.strip_prefix("plan ").unwrap_or(intro);
+    if MATERIAL.as_ref().is_some_and(|p| !p.is_match(actual)) {
+        return false;
+    }
+    if LOCAL_EDIT.as_ref().is_some_and(|p| p.is_match(clause))
+        || (!intro.contains(" and ") && EDIT_CONTENT.as_ref().is_some_and(|p| p.is_match(intro)))
+    {
+        return false;
+    }
+    let (Some(policy), Some(content), Some(capability)) =
+        (POLICY.as_ref(), CONTENT.as_ref(), CAPABILITY.as_ref())
+    else {
+        return true;
+    };
+    if let Some(action) = policy.captures(actual).and_then(|c| c.get(1)) {
+        let action = action.as_str();
+        if !content.is_match(action) {
+            return true;
+        }
+        // “List the risks and assumptions” is editorial. A separate handling
+        // constraint in the same sentence still governs the review.
+        return [" and ", " without ", " while ", " provided ", " then "]
+            .iter()
+            .any(|join| {
+                action
+                    .split(join)
+                    .skip(1)
+                    .any(|part| !content.is_match(part) && capability.is_match(part))
+            });
+    }
+    capability.is_match(actual)
 }
 
 fn restricts_external_clause(clause: &str) -> bool {
@@ -104,7 +202,8 @@ fn restricts_external_clause(clause: &str) -> bool {
             regex_lite::Regex::new(&format!("{direction}|{state}|{transfer}")).ok()
         },
     );
-    if BOUNDARY.as_ref().is_none_or(|p| p.is_match(clause))
+    if unresolved_draft_handling(clause)
+        || BOUNDARY.as_ref().is_none_or(|p| p.is_match(clause))
         || HANDLING
             .as_ref()
             .is_none_or(|pattern| pattern.is_match(clause))
@@ -411,10 +510,15 @@ fn permits_external_review(normalized: &str) -> bool {
         let review = format!(
             r"{directive}(?:use {reviewer} to |have {reviewer} |let {reviewer} )(?:review|recheck|assess) {material}"
         );
+        let named = format!(
+            r"{reviewer} (?:may|can|is authorized to) (?:review|assess|recheck) {material}"
+        );
+        let passive =
+            format!(r"{material} (?:may|can) be (?:reviewed|assessed|rechecked) by {reviewer}");
         let consent = format!(
             r"i (?:authorize|approve|permit|consent to) (?:external review of {material}|(?:sending|submitting) {material} to {reviewer}|{reviewer} (?:reviewing|rechecking) {material})"
         );
-        regex_lite::Regex::new(&format!(r"^(?:{submit}|{review}|{consent}|you (?:may|can) use external review)(?: now| again)?(?: without creating a (?:new )?(?:plan )?page)?$")).ok()
+        regex_lite::Regex::new(&format!(r"^(?:{submit}|{review}|{consent}|{named}|{passive}|you (?:may|can) use external review)(?: now| again)?(?: without creating a (?:new )?(?:plan )?page)?$")).ok()
     });
     GRANT.as_ref().is_some_and(|p| p.is_match(normalized))
 }
@@ -662,6 +766,7 @@ pub(crate) enum Choice {
 #[derive(Debug)]
 pub(crate) enum Event {
     Start(Uuid),
+    OwnerScopeChecked(Uuid, Result<PlanPageRestrictions, String>),
     AncestryChecked(Uuid, Result<(), String>),
     Reviewed(Uuid, Result<ReviewOutcome, String>),
     Poll(Uuid),
@@ -674,6 +779,7 @@ impl Event {
     fn candidate_id(&self) -> Uuid {
         match self {
             Self::Start(id)
+            | Self::OwnerScopeChecked(id, _)
             | Self::AncestryChecked(id, _)
             | Self::Reviewed(id, _)
             | Self::Poll(id)
@@ -693,6 +799,11 @@ pub(crate) enum Check {
 
 #[derive(Debug)]
 pub(crate) enum Work {
+    ReadOwnerScope {
+        id: Uuid,
+        thread: ThreadId,
+        turn: String,
+    },
     VerifyAncestry {
         id: Uuid,
         thread: ThreadId,
@@ -716,10 +827,13 @@ pub(crate) enum Work {
 
 #[derive(Debug)]
 enum Stage {
+    AwaitingOwnerScope,
+    ReadingOwnerScope,
     Queued,
     VerifyingAncestry,
     Reviewing,
     Checking(Receipt, Check),
+    WaitingForDisplay(Receipt),
     Visible(Receipt),
 }
 
@@ -743,8 +857,97 @@ struct PriorReview {
     revisions: usize,
 }
 
+/// Only restrictions travel to a fresh implementation thread. Review authority,
+/// receipts, Page bindings and open choices belong to their original thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlanPageRestrictions {
+    pub(crate) no_external_review: bool,
+    pub(crate) no_writes: bool,
+    pub(crate) no_creation: bool,
+}
+
+impl PlanPageRestrictions {
+    // The local history reader and live input must apply the same grants and restrictions.
+    fn observe_owner_scope(&mut self, text: &str, normalized: &str) -> bool {
+        let restriction = external_restriction(text);
+        if restriction != ExternalRestriction::None {
+            self.no_external_review = true;
+        } else if !text.contains(['?', '"', '\'', '“', '”', '‘', '’', '\n', ';'])
+            && permits_external_review(normalized)
+        {
+            self.no_external_review = false;
+        }
+        let prohibits_creation = [
+            "no new page",
+            "no page creation",
+            "without creating a page",
+            "without creating a new page",
+            "without creating a plan page",
+            "without creating a new plan page",
+            "don t create a page",
+            "do not create a page",
+            "don t create a new page",
+            "do not create a new page",
+            "don t create a plan page",
+            "do not create a plan page",
+        ]
+        .iter()
+        .any(|phrase| normalized.contains(phrase));
+        let permits_creation =
+            normalized == "you may create a plan page" || generic_page_creation(text);
+        if prohibits_creation {
+            self.no_creation = true;
+        } else if permits_creation {
+            self.no_creation = false;
+        }
+        let prohibits_writes = [
+            "read only",
+            "no page edits",
+            "without saving",
+            "without updating the page",
+            "don t save",
+            "do not save",
+            "never save",
+            "don t publish",
+            "do not publish",
+            "don t write to pages",
+            "do not write to pages",
+            "don t update the page",
+            "do not update the page",
+        ]
+        .iter()
+        .any(|phrase| normalized.contains(phrase));
+        if prohibits_writes || restriction == ExternalRestriction::ReviewAndStorage {
+            self.no_writes = true;
+        } else if permits_creation
+            || ["you may save to pages", "save the plan to pages"]
+                .iter()
+                .any(|phrase| normalized == *phrase)
+        {
+            self.no_writes = false;
+        }
+        prohibits_creation
+    }
+
+    pub(crate) fn carry_in_handoff(self, prompt: &mut String) {
+        // Keep scope in the new thread's own history so normal replay restores it.
+        // Each sentence can only restrict one operation.
+        if self.no_external_review {
+            prompt.push_str("\nNo Socrates review.");
+        }
+        if self.no_writes {
+            prompt.push_str("\nKeep Plan Pages read-only.");
+        }
+        if self.no_creation {
+            prompt.push_str("\nDo not create a new Page.");
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Gate {
+    needs_owner_history: bool,
+    cycle: Option<plan_review::ReviewCycle>,
     pending_packets: Vec<RevisionPacket>,
     target: Target,
     pub(super) live_plan_turn: Option<String>,
@@ -772,6 +975,29 @@ impl Gate {
 }
 
 impl ChatWidget {
+    pub(crate) fn require_plan_owner_history(&mut self) {
+        if self.native_plan_pages == crate::app_server_session::NativePlanPages::VerifiedLocal {
+            self.invalidate_plan_review();
+        }
+        self.plan_review_gate.needs_owner_history = true;
+    }
+
+    pub(crate) fn plan_page_restrictions(&self) -> PlanPageRestrictions {
+        let gate = &self.plan_review_gate;
+        PlanPageRestrictions {
+            no_external_review: gate.restrict_external_review,
+            no_writes: gate.restrict_writes,
+            no_creation: gate.restrict_creation,
+        }
+    }
+
+    pub(crate) fn inherit_plan_page_restrictions(&mut self, limits: PlanPageRestrictions) {
+        let gate = &mut self.plan_review_gate;
+        gate.restrict_external_review |= limits.no_external_review;
+        gate.restrict_writes |= limits.no_writes;
+        gate.restrict_creation |= limits.no_creation;
+    }
+
     pub(crate) fn invalidate_plan_review(&mut self) {
         self.plan_review_gate.candidate = None;
         self.bottom_pane.dismiss_view_by_id(VIEW_ID);
@@ -834,63 +1060,11 @@ impl ChatWidget {
             return;
         }
         let normalized = words(text);
-        let restriction = external_restriction(text);
-        if restriction != ExternalRestriction::None {
-            self.plan_review_gate.restrict_external_review = true;
-        } else if !text.contains(['?', '"', '\'', '“', '”', '‘', '’', '\n', ';'])
-            && permits_external_review(&normalized)
-        {
-            self.plan_review_gate.restrict_external_review = false;
-        }
-        let prohibits_creation = [
-            "no new page",
-            "no page creation",
-            "without creating a page",
-            "without creating a new page",
-            "without creating a plan page",
-            "without creating a new plan page",
-            "don t create a page",
-            "do not create a page",
-            "don t create a new page",
-            "do not create a new page",
-            "don t create a plan page",
-            "do not create a plan page",
-        ]
-        .iter()
-        .any(|phrase| normalized.contains(phrase));
-        let permits_creation =
-            normalized == "you may create a plan page" || generic_page_creation(text);
-        if prohibits_creation {
-            self.plan_review_gate.restrict_creation = true;
-        } else if permits_creation {
-            self.plan_review_gate.restrict_creation = false;
-        }
-        let prohibits_writes = [
-            "read only",
-            "no page edits",
-            "without saving",
-            "without updating the page",
-            "don t save",
-            "do not save",
-            "never save",
-            "don t publish",
-            "do not publish",
-            "don t write to pages",
-            "do not write to pages",
-            "don t update the page",
-            "do not update the page",
-        ]
-        .iter()
-        .any(|phrase| normalized.contains(phrase));
-        if prohibits_writes || restriction == ExternalRestriction::ReviewAndStorage {
-            self.plan_review_gate.restrict_writes = true;
-        } else if permits_creation
-            || ["you may save to pages", "save the plan to pages"]
-                .iter()
-                .any(|phrase| normalized == *phrase)
-        {
-            self.plan_review_gate.restrict_writes = false;
-        }
+        let mut limits = self.plan_page_restrictions();
+        let prohibits_creation = limits.observe_owner_scope(text, &normalized);
+        self.plan_review_gate.restrict_external_review = limits.no_external_review;
+        self.plan_review_gate.restrict_creation = limits.no_creation;
+        self.plan_review_gate.restrict_writes = limits.no_writes;
         let requested_target =
             has_title_reference(text) || (requests_new_page(text) && !prohibits_creation);
         // Recovery belongs to one owner-designated target. Repeating a proposal or a
@@ -966,8 +1140,11 @@ impl ChatWidget {
             self.plan_review_gate.incomplete_prior = true;
             return;
         };
-        if Some(packet.thread_id) == self.thread_id() || Some(packet.thread_id) == self.forked_from
-        {
+        if Some(packet.thread_id) == self.thread_id() {
+            // Reconcile same-thread replay against the local, Page-bound journal
+            // before applying historical digests to this cycle's retry budget.
+            self.plan_review_gate.pending_packets.push(packet);
+        } else if Some(packet.thread_id) == self.forked_from {
             self.merge_adverse_packet(packet);
         } else if self.forked_from.is_some() {
             self.plan_review_gate.pending_packets.push(packet);
@@ -1023,8 +1200,9 @@ impl ChatWidget {
         let request = self.plan_review_gate.title_request.as_deref();
         let title = request.and_then(requested_title);
         let read = tool == "chatgpt_space.read_page" && title.is_some();
-        let create = !self.plan_review_gate.restrict_external_review
-            && !self.plan_review_gate.restrict_writes
+        // Correlating an already authorized create result is local bookkeeping.
+        // The independent reviewer is gated separately at dispatch.
+        let create = !self.plan_review_gate.restrict_writes
             && !self.plan_review_gate.restrict_creation
             && tool == "chatgpt_space.create_page"
             && arguments["namespace"] == "plans"
@@ -1114,13 +1292,39 @@ impl ChatWidget {
             self.hold_plan("the plan has no matching live turn");
             return;
         }
+        if self.plan_review_gate.needs_owner_history {
+            let id = Uuid::new_v4();
+            self.plan_review_gate.candidate = Some(Candidate {
+                id,
+                thread,
+                turn,
+                text,
+                stage: Stage::AwaitingOwnerScope,
+                pending_choice: None,
+                task: None,
+            });
+            self.app_event_tx
+                .send(AppEvent::PlanReview(Event::Start(id)));
+            return;
+        }
         let Some(page) = self.plan_review_gate.target.page() else {
             self.recover_plan_page(thread, &text);
             return;
         };
-        match plan_review::load_rejections(self.config.codex_home.as_path(), thread, page) {
-            Ok((findings, digests)) => {
-                for finding in findings {
+        match plan_review::load_review_history(self.config.codex_home.as_path(), thread, page) {
+            Ok(history) => {
+                self.plan_review_gate.cycle = history.cycle;
+                for mut packet in std::mem::take(&mut self.plan_review_gate.pending_packets) {
+                    if packet.thread_id != thread {
+                        self.plan_review_gate.pending_packets.push(packet);
+                    } else if !history
+                        .discard_closed_packet(packet.cycle, &mut packet.rejected_digests)
+                    {
+                        self.merge_adverse_packet(packet);
+                    }
+                }
+                // Current journal obligations survive even if the same digest was rejected in a closed cycle.
+                for finding in history.open {
                     if !self
                         .plan_review_gate
                         .prior
@@ -1130,7 +1334,7 @@ impl ChatWidget {
                         self.plan_review_gate.prior.push(finding);
                     }
                 }
-                for digest in digests {
+                for digest in history.rejected {
                     if !self.plan_review_gate.rejected.contains(&digest) {
                         self.plan_review_gate.rejected.push(digest);
                     }
@@ -1276,6 +1480,10 @@ impl ChatWidget {
         let tx = self.app_event_tx.clone();
         let home = self.config.codex_home.to_path_buf();
         let task = match work {
+            Work::ReadOwnerScope { id, thread, turn } => tokio::spawn(async move {
+                let result = owner_history::read(&handle, thread, &turn).await;
+                tx.send(AppEvent::PlanReview(Event::OwnerScopeChecked(id, result)));
+            }),
             Work::VerifyAncestry {
                 id,
                 thread,
@@ -1327,7 +1535,31 @@ impl ChatWidget {
             return None;
         }
         match event {
+            Event::OwnerScopeChecked(_, result) => {
+                if !matches!(c.stage, Stage::ReadingOwnerScope) {
+                    return None;
+                }
+                match result {
+                    Ok(limits) => {
+                        self.inherit_plan_page_restrictions(limits);
+                        self.plan_review_gate.needs_owner_history = false;
+                        self.invalidate_plan_review();
+                        self.start_plan_review();
+                    }
+                    Err(error) => self.hold_plan(&error),
+                }
+                return None;
+            }
             Event::Start(id) => {
+                if matches!(c.stage, Stage::AwaitingOwnerScope) {
+                    let work = Work::ReadOwnerScope {
+                        id,
+                        thread: c.thread,
+                        turn: c.turn.clone(),
+                    };
+                    self.plan_review_gate.candidate.as_mut()?.stage = Stage::ReadingOwnerScope;
+                    return Some(work);
+                }
                 if !matches!(c.stage, Stage::Queued) {
                     return None;
                 }
@@ -1404,6 +1636,13 @@ impl ChatWidget {
                 }
             }
             Event::Poll(id) => {
+                if let Stage::WaitingForDisplay(receipt) = &c.stage {
+                    if self.bottom_pane.no_modal_or_popup_active() {
+                        return self.check_plan_receipt(id, Check::Display, receipt.clone());
+                    }
+                    self.schedule_plan_poll(id);
+                    return None;
+                }
                 let Stage::Visible(receipt) = &c.stage else {
                     return None;
                 };
@@ -1467,7 +1706,10 @@ impl ChatWidget {
                     return self.check_plan_receipt(id, Check::Accept(choice), receipt);
                 }
                 if kind == Check::Display && !self.bottom_pane.no_modal_or_popup_active() {
-                    self.invalidate_plan_review();
+                    // Keep the open popup. Once it closes, verify the Page again before drawing.
+                    self.plan_review_gate.candidate.as_mut()?.stage =
+                        Stage::WaitingForDisplay(receipt.clone());
+                    self.schedule_plan_poll(id);
                     return None;
                 }
                 match kind {
@@ -1555,6 +1797,17 @@ impl ChatWidget {
             return;
         };
         let packet = RevisionPacket {
+            // The very first attempt may have created the journal after Start.
+            cycle: self.plan_review_gate.cycle.or_else(|| {
+                let page = self.plan_review_gate.target.page()?;
+                let history = plan_review::load_review_history(
+                    self.config.codex_home.as_path(),
+                    thread,
+                    page,
+                )
+                .ok()?;
+                history.cycle.filter(|_| !history.open.is_empty())
+            }),
             thread_id: thread,
             page_id: self.plan_review_gate.target.page().map(str::to_owned),
             prior: self.plan_review_gate.prior.clone(),

@@ -6,6 +6,7 @@ use super::sha256;
 use codex_protocol::ThreadId;
 use serde::Deserialize;
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::fs::DirBuilder;
 use std::fs::File;
@@ -51,6 +52,42 @@ struct State<P = Pending> {
     open: Vec<Finding>,
     rejected: Vec<String>,
     pending: Option<P>,
+    #[serde(default)]
+    cycle: Option<ReviewCycle>,
+    #[serde(default)]
+    retired_unstamped: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewCycle {
+    ledger: Uuid,
+    number: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReviewHistory {
+    pub(crate) open: Vec<Finding>,
+    pub(crate) rejected: Vec<String>,
+    pub(crate) cycle: Option<ReviewCycle>,
+    retired_unstamped: BTreeSet<String>,
+}
+
+impl ReviewHistory {
+    // A packet from another local home (or a newer cycle) has no proven closure here.
+    pub(crate) fn discard_closed_packet(
+        &self,
+        packet: Option<ReviewCycle>,
+        digests: &mut Vec<String>,
+    ) -> bool {
+        if let Some(packet) = packet {
+            return self.cycle.is_some_and(|current| {
+                current.ledger == packet.ledger && packet.number < current.number
+            });
+        }
+        digests.retain(|digest| !self.retired_unstamped.contains(digest));
+        digests.is_empty()
+    }
 }
 
 fn private_directory(home: &Path) -> Result<PathBuf, String> {
@@ -110,7 +147,7 @@ fn decode_state(bytes: &[u8]) -> Result<State, String> {
         .map_err(|_| UNREADABLE)?
         .version
     {
-        2 => serde_json::from_slice(bytes).map_err(|_| UNREADABLE.into()),
+        2 | 3 => serde_json::from_slice(bytes).map_err(|_| UNREADABLE.into()),
         1 => {
             let legacy: State<LegacyPending> =
                 serde_json::from_slice(bytes).map_err(|_| UNREADABLE)?;
@@ -135,6 +172,8 @@ fn decode_state(bytes: &[u8]) -> Result<State, String> {
                 open: legacy.open,
                 rejected: legacy.rejected,
                 pending,
+                cycle: None,
+                retired_unstamped: BTreeSet::new(),
             })
         }
         _ => Err(UNREADABLE.into()),
@@ -160,6 +199,12 @@ fn read_state(path: &Path, thread: ThreadId, page: &str) -> Result<Option<State>
         || state.page != page
         || state.open.len() > MAX_FINDINGS
         || state.rejected.len() > MAX_DIGESTS
+        || (state.version == 3 && state.cycle.is_none())
+        || state.retired_unstamped.len() > MAX_DIGESTS * 2
+        || state
+            .retired_unstamped
+            .iter()
+            .any(|digest| !valid_digest(digest))
         || state.open.iter().any(|f| {
             f.id.trim().is_empty()
                 || f.description.trim().is_empty()
@@ -174,25 +219,41 @@ fn read_state(path: &Path, thread: ThreadId, page: &str) -> Result<Option<State>
     {
         return Err("Socrates journal does not match this thread and Page.".into());
     }
-    // v1 left completed cycles’ rejected digests behind even after a checked pass.
-    if state.version == 1 && state.open.is_empty() && state.pending.is_none() {
-        state.rejected.clear();
+    if state.version < 3 {
+        // v1 retained rejected digests after resolving their findings. v2 cleared
+        // them, and kept a pending marker until the final Page readback.
+        let drained = state.pending.is_none() && state.open.is_empty();
+        state.cycle = None;
+        state.retired_unstamped.clear();
+        if drained && state.version == 1 {
+            state.retired_unstamped = std::mem::take(&mut state.rejected).into_iter().collect();
+        }
+        if drained {
+            state.rejected.clear();
+        }
     }
     Ok(Some(state))
 }
 
-pub(crate) fn load_rejections(
+pub(crate) fn load_review_history(
     home: &Path,
     thread: ThreadId,
     page: &str,
-) -> Result<(Vec<Finding>, Vec<String>), String> {
+) -> Result<ReviewHistory, String> {
     let dir = private_directory(home)?;
     let state = read_state(
         &dir.join(format!("{}.json", key(thread, page))),
         thread,
         page,
     )?;
-    Ok(state.map_or_else(|| (Vec::new(), Vec::new()), |s| (s.open, s.rejected)))
+    Ok(
+        state.map_or_else(ReviewHistory::default, |s| ReviewHistory {
+            open: s.open,
+            rejected: s.rejected,
+            cycle: s.cycle,
+            retired_unstamped: s.retired_unstamped,
+        }),
+    )
 }
 
 pub(super) struct Journal {
@@ -263,13 +324,18 @@ impl Journal {
         }
         let path = dir.join(format!("{name}.json"));
         let state = read_state(&path, thread, page)?.unwrap_or_else(|| State {
-            version: 2,
+            version: 3,
             thread,
             page: page.into(),
             generation: Uuid::new_v4(),
             open: vec![],
             rejected: vec![],
             pending: None,
+            cycle: Some(ReviewCycle {
+                ledger: Uuid::new_v4(),
+                number: 0,
+            }),
+            retired_unstamped: BTreeSet::new(),
         });
         let mut journal = Self {
             _lock: lock,
@@ -277,9 +343,13 @@ impl Journal {
             path,
             state,
         };
-        if exclusive && journal.state.version == 1 {
+        if exclusive && journal.state.version < 3 {
             // Drop any historical draft bytes before a Page read or a reviewer call can fail.
-            journal.state.version = 2;
+            journal.state.version = 3;
+            journal.state.cycle = Some(ReviewCycle {
+                ledger: Uuid::new_v4(),
+                number: 0,
+            });
             journal.save()?;
         }
         Ok(Some(journal))
@@ -355,6 +425,21 @@ impl Journal {
     pub(super) fn finalize(&mut self, remaining: &[Finding]) -> Result<(), String> {
         self.state.open = remaining.to_vec();
         if remaining.is_empty() {
+            let cycle = self
+                .state
+                .cycle
+                .as_mut()
+                .ok_or("Missing Socrates journal cycle.")?;
+            if cycle.number == 0 {
+                // Only the migration/first cycle can have untagged local packets.
+                self.state
+                    .retired_unstamped
+                    .extend(self.state.rejected.iter().cloned());
+            }
+            cycle.number = cycle
+                .number
+                .checked_add(1)
+                .ok_or("Socrates cycle counter overflow.")?;
             self.state.rejected.clear();
         }
         self.state.pending = None;
@@ -402,10 +487,10 @@ mod tests {
             j.record(&old, std::slice::from_ref(&a)).unwrap();
             // An update invalidated sequence 1 before its final readback.
         }
-        assert_eq!(
-            load_rejections(home.path(), thread, p).unwrap(),
-            (vec![a.clone()], vec![old.clone()])
-        );
+        let active = load_review_history(home.path(), thread, p).unwrap();
+        assert_eq!(active.open, [a.clone()]);
+        assert_eq!(active.rejected, [old.clone()]);
+        assert!(active.cycle.is_some());
         {
             let mut j = Journal::lock(home.path(), thread, p).unwrap();
             j.begin(home.path(), 2, &new, &[]).unwrap();
@@ -423,12 +508,12 @@ mod tests {
         assert!(j.state.pending.is_none());
         assert!(j.known_rejection(&old) && j.known_rejection(&new));
         assert_eq!(
-            load_rejections(home.path(), ThreadId::new(), p).unwrap(),
-            (vec![], vec![])
+            load_review_history(home.path(), ThreadId::new(), p).unwrap(),
+            ReviewHistory::default()
         );
         assert_eq!(
-            load_rejections(home.path(), thread, "other").unwrap(),
-            (vec![], vec![])
+            load_review_history(home.path(), thread, "other").unwrap(),
+            ReviewHistory::default()
         );
     }
 
@@ -477,7 +562,7 @@ mod tests {
         let journal = Journal::lock(home.path(), thread, "p").unwrap();
         let persisted = fs::read_to_string(&path).unwrap();
         let state: State = serde_json::from_str(&persisted).unwrap();
-        assert_eq!(state.version, 2);
+        assert_eq!(state.version, 3);
         assert_eq!(state.generation, generation);
         let pending = state.pending.unwrap();
         assert_eq!(pending.sequence, 7);
@@ -507,8 +592,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            load_rejections(home.path(), thread, "p").unwrap(),
-            (vec![], vec![])
+            load_review_history(home.path(), thread, "p").unwrap(),
+            ReviewHistory {
+                retired_unstamped: rejected.into_iter().collect(),
+                ..ReviewHistory::default()
+            }
         );
         assert!(
             Journal::lock(home.path(), thread, "p")
@@ -542,6 +630,46 @@ mod tests {
     }
 
     #[test]
+    fn closed_review_cycles_retire_only_their_local_packets_and_known_legacy_digests() {
+        let home = tempfile::tempdir().unwrap();
+        let thread = ThreadId::new();
+        let mut journal = Journal::lock(home.path(), thread, "p").unwrap();
+        let first = journal.state.cycle.unwrap();
+        let old = sha256(b"old");
+        let fresh = sha256(b"new");
+        journal.begin(home.path(), 1, &old, &[]).unwrap();
+        journal.record(&old, &[finding("P1-old")]).unwrap();
+        journal
+            .begin(home.path(), 2, &sha256(b"revised"), &[])
+            .unwrap();
+        journal.finalize(&[]).unwrap();
+        let second = journal.state.cycle.unwrap();
+        journal.begin(home.path(), 3, &fresh, &[]).unwrap();
+        journal.record(&fresh, &[finding("P1-fresh")]).unwrap();
+        let current = load_review_history(home.path(), thread, "p").unwrap();
+        assert!(current.discard_closed_packet(Some(first), &mut vec![old.clone()]));
+        assert!(!current.discard_closed_packet(Some(second), &mut vec![fresh.clone()]));
+        let other_home = ReviewCycle {
+            ledger: Uuid::new_v4(),
+            number: first.number,
+        };
+        assert!(!current.discard_closed_packet(Some(other_home), &mut vec![old.clone()]));
+        let mut mixed = vec![old.clone(), fresh.clone()];
+        assert!(!current.discard_closed_packet(None, &mut mixed));
+        assert_eq!(mixed, [fresh.clone()]);
+        assert!(current.discard_closed_packet(None, &mut vec![old.clone()]));
+        journal
+            .begin(home.path(), 4, &sha256(b"checked again"), &[])
+            .unwrap();
+        journal.finalize(&[]).unwrap();
+        let final_cycle = load_review_history(home.path(), thread, "p").unwrap();
+        assert!(final_cycle.discard_closed_packet(Some(second), &mut vec![fresh.clone()]));
+        // A later untagged digest has no verifiable local cycle identity.
+        assert!(!final_cycle.discard_closed_packet(None, &mut vec![fresh]));
+        assert!(final_cycle.discard_closed_packet(None, &mut vec![old]));
+    }
+
+    #[test]
     fn unreadable_journal_never_looks_like_no_obligations() {
         let home = tempfile::tempdir().unwrap();
         let thread = ThreadId::new();
@@ -549,7 +677,7 @@ mod tests {
         let path = j.path.clone();
         drop(j);
         fs::write(&path, "{").unwrap();
-        assert!(load_rejections(home.path(), thread, "p").is_err());
+        assert!(load_review_history(home.path(), thread, "p").is_err());
         assert!(Journal::lock(home.path(), thread, "p").is_err());
     }
 }

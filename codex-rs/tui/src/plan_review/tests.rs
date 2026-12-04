@@ -273,10 +273,9 @@ async fn fresh_page_review_uses_only_current_text_and_closes_the_cycle_after_rea
     .await;
     assert!(stale.is_err());
     assert_eq!(reads.get(), 2);
-    assert_eq!(
-        load_rejections(home.path(), thread, page).unwrap(),
-        (vec![finding.clone()], vec![sha256(first.as_bytes())])
-    );
+    let history = load_review_history(home.path(), thread, page).unwrap();
+    assert_eq!(history.open, [finding.clone()]);
+    assert_eq!(history.rejected, [sha256(first.as_bytes())]);
 
     let calls = Cell::new(0);
     let passed = review_with(
@@ -302,10 +301,31 @@ async fn fresh_page_review_uses_only_current_text_and_closes_the_cycle_after_rea
     };
     assert!(receipt.matches_proposal(current));
     assert!(journal::Journal::for_receipt(&receipt, receipt.journal.as_ref().unwrap()).is_ok());
-    assert_eq!(
-        load_rejections(home.path(), thread, page).unwrap(),
-        (vec![], vec![])
-    );
+    let history = load_review_history(home.path(), thread, page).unwrap();
+    assert!(history.open.is_empty() && history.rejected.is_empty());
+    assert!(history.discard_closed_packet(None, &mut vec![sha256(first.as_bytes())]));
+}
+
+/// Exercise the production journal and exact-readback path with a local inert reviewer.
+pub(crate) async fn review_saved_page_for_test(
+    home: &std::path::Path,
+    thread: ThreadId,
+    page: &str,
+    sequence: u64,
+    text: &str,
+    findings: Vec<Finding>,
+) -> ReviewOutcome {
+    review_with(
+        home.to_owned(),
+        thread,
+        Some(page.into()),
+        text.into(),
+        vec![],
+        |_| std::future::ready(Ok((sequence, text.to_owned()))),
+        |_, _, _| std::future::ready(Ok(findings)),
+    )
+    .await
+    .unwrap()
 }
 
 #[test]

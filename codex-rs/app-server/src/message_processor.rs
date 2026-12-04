@@ -1870,14 +1870,11 @@ impl MessageProcessor {
                 ))
             }
             ClientRequest::PlanPageRead { params, .. } => {
-                if cfg!(target_os = "macos")
-                    && matches!(
-                        session.origin,
-                        crate::transport::ConnectionOrigin::InProcess
-                            | crate::transport::ConnectionOrigin::LocalDaemonSocket
-                    )
-                    && app_server_client_name.as_deref() == Some("codex-tui")
-                {
+                if crate::transport::native_plan_page_client(
+                    cfg!(target_os = "macos"),
+                    session.origin,
+                    app_server_client_name.as_deref(),
+                ) {
                     self.mcp_processor.read_plan_page(&request_id, params).await
                 } else {
                     Err(invalid_request(

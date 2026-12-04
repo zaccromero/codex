@@ -1181,8 +1181,12 @@ impl App {
                         started.session.approval_policy,
                     )?;
                 }
-                self.enqueue_primary_thread_session(started.session, started.turns)
-                    .await?;
+                self.enqueue_primary_thread_session_with_presentation(
+                    started.session,
+                    started.turns,
+                    ThreadAttachPresentation::Fresh,
+                )
+                .await?;
                 self.apply_backend_banner_fallback(app_server).await;
                 if let Some(model) = self.harness_overrides.model.as_deref()
                     && model == self.chat_widget.current_model()
@@ -1385,7 +1389,9 @@ impl App {
             })
             .await
         {
-            Ok(prompt) => {
+            Ok(mut prompt) => {
+                let limits = self.chat_widget.plan_page_restrictions();
+                limits.carry_in_handoff(&mut prompt);
                 self.clear_terminal_ui(tui, /*redraw_header*/ false)?;
                 self.reset_app_ui_state_after_clear();
                 self.adopt_fresh_session(
@@ -1397,6 +1403,9 @@ impl App {
                     /*new_thread_name*/ None,
                 )
                 .await;
+                if self.chat_widget.thread_id() == Some(thread_id) {
+                    self.chat_widget.inherit_plan_page_restrictions(limits);
+                }
             }
             Err(err) => {
                 let _ = app_server.thread_unsubscribe(thread_id).await;

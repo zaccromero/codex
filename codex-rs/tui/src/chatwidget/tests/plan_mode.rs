@@ -2260,6 +2260,106 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
 }
 
 #[tokio::test]
+async fn native_plan_card_remembers_an_authorized_page_while_reviewer_consent_is_withheld() {
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+    let (mut chat, mut events, mut ops) = page_review_widget().await;
+    complete_user_message(&mut chat, "review-paused", "No Socrates review.");
+    complete_user_message(
+        &mut chat,
+        "create",
+        "Create a Plan Page titled “Quillhaven Draft”.",
+    );
+    let new_page = "page_22222222222222222222222222222222";
+    chat.observe_plan_page_tool(&page_create_item(new_page, "Quillhaven Draft"), "turn-1");
+    begin_review_turn(&mut chat, "held", REVISED_PLAN);
+    assert!(take_native_review(&mut events).is_none());
+    assert!(ops.try_recv().is_err());
+    complete_user_message(&mut chat, "grant", "You may use external review.");
+    begin_review_turn(&mut chat, "authorized", REVISED_PLAN);
+    let id = next_native_review(&mut events);
+    assert!(
+        matches!(chat.advance_plan_review(Event::Start(id)), Some(Work::Review {page:Some(page), ..}) if page == new_page)
+    );
+    assert!(
+        ops.try_recv().is_err(),
+        "the previously created Page must not be recreated"
+    );
+}
+
+#[tokio::test]
+async fn native_plan_card_holds_unknown_audiences_before_dispatch_until_reauthorized() {
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+
+    // The same structural policy applies when the destination has never appeared
+    // in a product config, reviewer name, or list of privacy words.
+    let mut restricted = vec![
+        "This plan must never leave our organization.".to_owned(),
+        "Local only please.".to_owned(),
+        "No uploads.".to_owned(),
+        "Private plan please.".to_owned(),
+        "Do not save this anywhere.".to_owned(),
+    ];
+    for name in ["Quillhaven Seven", "Zircon Kite 831"] {
+        restricted.extend([
+            format!("This draft must never leave {name}."),
+            format!("Keep the review within {name}."),
+            format!("Only {name} may read this proposal."),
+            format!("This plan is for {name} alone."),
+            format!("Access to this draft is granted to {name}."),
+            format!("The proposal must be kept inside {name}."),
+            format!("Share this draft with {name}."),
+            format!("This plan must remain under {name}."),
+            format!("The audience for this proposal is {name}."),
+            format!("Nothing leaves {name}."),
+        ]);
+    }
+    for instruction in restricted {
+        let (mut chat, mut events, mut ops) = page_review_widget().await;
+        begin_review_turn(&mut chat, "queued", REVISED_PLAN);
+        let queued = next_native_review(&mut events);
+        complete_user_message(&mut chat, "privacy", &instruction);
+        assert!(
+            chat.advance_plan_review(Event::Start(queued)).is_none(),
+            "{instruction}"
+        );
+        complete_user_message(
+            &mut chat,
+            "neutral",
+            "The plan should explain how to test access to the staging bucket.",
+        );
+        begin_review_turn(&mut chat, "held", REVISED_PLAN);
+        assert!(take_native_review(&mut events).is_none(), "{instruction}");
+        assert!(!review_card_shown(&chat));
+        assert!(ops.try_recv().is_err(), "{instruction}");
+        complete_user_message(
+            &mut chat,
+            "grant",
+            "Socrates may review this revised draft.",
+        );
+        begin_review_turn(&mut chat, "approved", REVISED_PLAN);
+        let id = take_native_review(&mut events)
+            .unwrap_or_else(|| panic!("failed to release {instruction}"));
+        assert!(
+            matches!(chat.advance_plan_review(Event::Start(id)), Some(Work::Review {page:Some(page), ..}) if page == REVIEW_PAGE)
+        );
+    }
+    for instruction in [
+        "Update this draft to describe data transfer to Quillhaven Seven.",
+        "The plan must list who can access the staging service.",
+        "Add the file sharing acceptance test to this draft.",
+        "Review this Page read-only.",
+        "Use Socrates to review this Page without creating a new Page.",
+    ] {
+        let (mut chat, mut events, _ops) = page_review_widget().await;
+        complete_user_message(&mut chat, "edit", instruction);
+        begin_review_turn(&mut chat, "normal", REVISED_PLAN);
+        assert!(take_native_review(&mut events).is_some(), "{instruction}");
+    }
+}
+
+#[tokio::test]
 async fn native_plan_card_retains_page_permissions_after_acceptance() {
     use crate::plan_review::Receipt;
     use crate::plan_review::ReviewOutcome;
@@ -2386,6 +2486,7 @@ async fn native_plan_card_requires_direct_affirmative_reauthorization_of_the_bou
     for grant in [
         "Please have Socrates recheck this draft.",
         "I consent to submitting this plan to Socrates.",
+        "This revised draft may be reviewed by Socrates.",
         "You can send the revised Page to the external reviewer now.",
     ] {
         let (mut chat, mut events, mut ops) = page_review_widget().await;
@@ -3020,6 +3121,93 @@ async fn unverified_local_daemon_holds_card_without_reviewer_submission() {
 }
 
 #[tokio::test]
+async fn native_plan_card_resume_after_checked_cycle_keeps_only_current_local_obligations() {
+    use crate::plan_review::Finding;
+    use crate::plan_review::ReviewOutcome;
+    use crate::plan_review::review_saved_page_for_test;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+
+    let (mut chat, mut events, mut ops) = page_review_widget().await;
+    let thread = chat.thread_id().unwrap();
+    let home = chat.config.codex_home.as_path().to_owned();
+    let old = Finding {
+        id: "old".into(),
+        severity: "P1".into(),
+        description: "Check a prior revision".into(),
+    };
+    let mut digests = vec![];
+    for index in 0..5 {
+        let text = format!("Previously rejected draft {index}");
+        assert!(matches!(
+            review_saved_page_for_test(
+                &home,
+                thread,
+                REVIEW_PAGE,
+                index + 1,
+                &text,
+                vec![old.clone()]
+            )
+            .await,
+            ReviewOutcome::Rejected(_)
+        ));
+        digests.push(crate::plan_review::sha256(text.as_bytes()));
+    }
+    let prompt = format!(
+        "Revise this plan to address the independent Socrates findings.\nNative Socrates revision packet: {}",
+        serde_json::json!({"thread_id":thread, "page_id":REVIEW_PAGE,
+          "prior":[old], "open_ids":["old"], "rejected_digests":digests})
+    );
+    let current = Finding {
+        id: "current".into(),
+        severity: "P1".into(),
+        description: "Check this revision".into(),
+    };
+    assert!(matches!(
+        review_saved_page_for_test(&home, thread, REVIEW_PAGE, 6, REVISED_PLAN, vec![]).await,
+        ReviewOutcome::Passed(_)
+    ));
+    assert!(matches!(
+        review_saved_page_for_test(
+            &home,
+            thread,
+            REVIEW_PAGE,
+            7,
+            "Current rejected draft",
+            vec![current.clone()]
+        )
+        .await,
+        ReviewOutcome::Rejected(_)
+    ));
+
+    // Resume a widget with the saved host journal. Transcript replay has no approval capability.
+    complete_user_message(&mut chat, "past-correction", &prompt);
+    begin_review_turn(&mut chat, "new", "Previously rejected draft 0");
+    assert!(!review_card_shown(&chat));
+    let id = next_native_review(&mut events);
+    assert!(
+        matches!(chat.advance_plan_review(Event::Start(id)), Some(Work::Review { prior, .. }) if prior == [current.clone()])
+    );
+    chat.advance_plan_review(Event::Reviewed(
+        id,
+        Ok(ReviewOutcome::Rejected(vec![current])),
+    ));
+    let Op::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+        panic!("expected an automatic correction in the new cycle");
+    };
+    let UserInput::Text { text, .. } = &items[0] else {
+        panic!("expected a correction packet")
+    };
+    let (_, packet) = text
+        .split_once("\nNative Socrates revision packet: ")
+        .unwrap();
+    let packet: serde_json::Value = serde_json::from_str(packet).unwrap();
+    assert_eq!(packet["cycle"]["number"], 1);
+    assert!(packet["cycle"]["ledger"].as_str().is_some());
+    assert!(!review_card_shown(&chat));
+}
+
+#[tokio::test]
 async fn native_plan_card_fork_of_fork_waits_for_adverse_packet_ancestry_before_review() {
     use plan_review_gate::Event;
     use plan_review_gate::Work;
@@ -3113,4 +3301,40 @@ async fn native_plan_metadata_change_rechecks_without_reusing_the_old_click() {
         ops.try_recv().is_err(),
         "no new authoring turn or implicit acceptance"
     );
+}
+
+#[tokio::test]
+async fn native_plan_waits_for_open_popup_then_checks_the_page_before_display() {
+    use crate::plan_review::Receipt;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Check;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+    let (mut chat, mut events, _ops) = page_review_widget().await;
+    begin_review_turn(&mut chat, "turn", REVISED_PLAN);
+    let id = next_native_review(&mut events);
+    chat.advance_plan_review(Event::Start(id));
+    let receipt = Receipt::for_test(
+        chat.thread_id().unwrap(),
+        Some(REVIEW_PAGE.into()),
+        Some(3),
+        REVISED_PLAN,
+    );
+    chat.advance_plan_review(Event::Reviewed(id, Ok(ReviewOutcome::Passed(receipt))));
+    let preset = get_available_model(&chat, "gpt-5.5");
+    chat.open_reasoning_popup(preset);
+    chat.advance_plan_review(Event::Checked(id, Check::Display, Ok(())));
+    assert!(!review_card_shown(&chat));
+    assert!(chat.advance_plan_review(Event::Poll(id)).is_none());
+    chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+    assert!(matches!(
+        chat.advance_plan_review(Event::Poll(id)),
+        Some(Work::Check {
+            kind: Check::Display,
+            ..
+        })
+    ));
+    assert!(!review_card_shown(&chat));
+    chat.advance_plan_review(Event::Checked(id, Check::Display, Ok(())));
+    assert!(review_card_shown(&chat));
 }

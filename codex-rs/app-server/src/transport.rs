@@ -102,6 +102,20 @@ impl OutboundConnectionState {
     }
 }
 
+/// Both Plan enrollment and automatic Page reads require this same local Mac client.
+pub(crate) fn native_plan_page_client(
+    macos: bool,
+    origin: ConnectionOrigin,
+    client: Option<&str>,
+) -> bool {
+    macos
+        && matches!(
+            origin,
+            ConnectionOrigin::InProcess | ConnectionOrigin::LocalDaemonSocket
+        )
+        && client == Some("codex-tui")
+}
+
 fn should_skip_notification_for_connection(
     connection_state: &OutboundConnectionState,
     message: &OutgoingMessage,

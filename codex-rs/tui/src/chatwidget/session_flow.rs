@@ -372,6 +372,7 @@ impl ChatWidget {
         );
         self.invalidate_plan_review();
         self.plan_review_gate = Default::default();
+        self.require_plan_owner_history();
         self.turn_lifecycle.reset_thread();
         self.review = Default::default();
         self.transcript.take_active_cell();

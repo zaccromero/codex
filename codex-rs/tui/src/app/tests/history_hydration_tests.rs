@@ -452,3 +452,146 @@ async fn cloud_complete_transcript_includes_error_from_an_older_zero_item_turn()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn plan_owner_history_replays_paginated_resume_before_page_or_review() -> Result<()> {
+    use crate::app_server_session::NativePlanPages;
+    use crate::app_server_session::ResumeModelSettings;
+    use crate::chatwidget::plan_review_gate::Event as PlanEvent;
+    use codex_app_server_protocol::ItemCompletedNotification;
+    use codex_app_server_protocol::TurnCompletedNotification;
+    use codex_app_server_protocol::TurnStartedNotification;
+    use codex_app_server_protocol::TurnStatus;
+    let (fixture, _home, target) = history_fixture(&[8; 18]).await?;
+    let path = target.path.as_ref().unwrap();
+    let saved = std::fs::read_to_string(path)?;
+    assert!(saved.contains("prompt 0 2"));
+    std::fs::write(
+        path,
+        saved.replace("prompt 0 2", "Do not put this plan online."),
+    )?;
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    app.config = fixture.config.clone();
+    app.local_settings.transcript_mode = TranscriptMode::Owned;
+    let (mut server, requests, proxy) = start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+    let resumed = server
+        .resume_thread(
+            &app.local_settings,
+            app.config.clone(),
+            target.thread_id,
+            ResumeModelSettings::RestoreFromThread,
+        )
+        .await?;
+    assert!(
+        resumed
+            .turns
+            .iter()
+            .flat_map(|t| &t.items)
+            .all(|item| item.id() != "item-0-2")
+    );
+    let mut turn = resumed.turns.last().expect("current turn").clone();
+    assert_eq!(turn.id, "turn-17");
+    turn.items.clear();
+    app.chat_widget.native_plan_pages = NativePlanPages::VerifiedLocal;
+    app.enqueue_primary_thread_session(resumed.session, resumed.turns)
+        .await?;
+    assert!(!app.chat_widget.plan_page_restrictions().no_external_review);
+    app.chat_widget
+        .set_feature_enabled(Feature::CollaborationModes, true);
+    app.chat_widget.set_collaboration_mask(
+        crate::collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
+    );
+    let id = target.thread_id.to_string();
+    turn.status = TurnStatus::InProgress;
+    app.chat_widget.handle_server_notification(
+        ServerNotification::TurnStarted(TurnStartedNotification {
+            thread_id: id.clone(),
+            turn: turn.clone(),
+        }),
+        None,
+    );
+    app.chat_widget.handle_server_notification(
+        ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+            id.clone(),
+            turn.id.clone(),
+            ThreadItemPayload::UserMessage {
+                id: "owner".into(),
+                client_id: None,
+                content: vec![codex_app_server_protocol::UserInput::Text {
+                    text: "Update the Plan Page page_11111111111111111111111111111111".into(),
+                    text_elements: vec![],
+                }],
+            },
+            None,
+            0,
+        )),
+        None,
+    );
+    app.chat_widget.handle_server_notification(
+        ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+            id.clone(),
+            turn.id.clone(),
+            ThreadItemPayload::Plan {
+                id: "plan".into(),
+                text: "Review the draft".into(),
+            },
+            None,
+            0,
+        )),
+        None,
+    );
+    turn.status = TurnStatus::Completed;
+    app.chat_widget.handle_server_notification(
+        ServerNotification::TurnCompleted(TurnCompletedNotification {
+            thread_id: id,
+            turn,
+        }),
+        None,
+    );
+    let request = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            AppEvent::PlanReview(PlanEvent::Start(id)) => Some(id),
+            _ => None,
+        })
+        .expect("schedule policy recovery");
+    assert!(!app.chat_widget.has_active_modal());
+    app.chat_widget
+        .process_plan_review(PlanEvent::Start(request), server.request_handle());
+    let checked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(AppEvent::PlanReview(event @ PlanEvent::OwnerScopeChecked(_, _))) =
+                events.recv().await
+            {
+                break event;
+            }
+        }
+    })
+    .await?;
+    assert!(
+        matches!(&checked, PlanEvent::OwnerScopeChecked(id, Ok(limits)) if *id==request && limits.no_external_review)
+    );
+    app.chat_widget
+        .process_plan_review(checked, server.request_handle());
+    assert!(app.chat_widget.plan_page_restrictions().no_external_review);
+    assert!(!app.chat_widget.has_active_modal());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .all(|e| !matches!(e, AppEvent::PlanReview(_)))
+    );
+    assert!(
+        recorded_params(&requests, "thread/turns/list")
+            .iter()
+            .filter(|p| p["sortDirection"] == "asc" && p["itemsView"] == "full")
+            .count()
+            >= 3
+    );
+    assert!(recorded_params(&requests, "planPage/read").is_empty());
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}

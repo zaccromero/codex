@@ -2,9 +2,12 @@
 //! is accepted as proof of review.
 mod journal;
 mod reviewer;
-pub(crate) use journal::load_rejections;
+pub(crate) use journal::ReviewCycle;
+pub(crate) use journal::load_review_history;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::review_saved_page_for_test;
 
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_protocol::ClientRequest;
