@@ -2145,6 +2145,7 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
         "Do not take this plan onto the web.",
         "This plan going online is not allowed.",
         "Avoid network access.",
+        "You must work without network access.",
         "No internet connection.",
         "Review this plan without accessing the network.",
         "Never put the draft in the cloud.",
@@ -2201,6 +2202,8 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
         rehearsal.as_str(),
         "Use Socrates to review this Page without creating a new Page in the cloud.",
         "Plan an editor that works without network access.",
+        "Plan an editor that must work without network access.",
+        "The editor needs to operate without network access.",
         "Plan an offline mode for the editor.",
         "Plan private messaging for the editor.",
     ] {
@@ -2238,6 +2241,7 @@ async fn native_plan_card_restores_only_the_review_scope_the_owner_reauthorized(
 
     for (old_scope, may_revise) in [
         ("Do not send the plan to Socrates.", true),
+        ("No Socrates review.", true),
         (
             "Do not send the plan to Socrates. Do not update the Page.",
             false,

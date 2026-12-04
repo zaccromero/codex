@@ -429,9 +429,19 @@ fn parse_route(bytes: &[u8], observation: RouteObservation) -> Result<Provider, 
 }
 
 async fn launch(provider: Provider, runner: &Runner<'_>, input: &[u8]) -> Result<Output, String> {
-    let (name, args, label): (&str, &[&str], &str) = match provider {
-        Provider::Claude => (
-            "claude",
+    // This decision must precede process creation: a tool-call event arrives after
+    // execution. Cursor ask/sandbox permits tools, and its internal tool filter is
+    // a request header rather than an enforced client-side denial.
+    let executable = match provider {
+        Provider::Claude => runner.home.join(".local/bin/claude"),
+        Provider::Grok => return Err(
+            "Socrates review is on hold. Cursor/Grok has no verified tool-free mode for this Page."
+                .into(),
+        ),
+    };
+    runner
+        .run(
+            &executable,
             &[
                 "-p",
                 "--agent",
@@ -445,31 +455,8 @@ async fn launch(provider: Provider, runner: &Runner<'_>, input: &[u8]) -> Result
                 "--output-format",
                 "json",
             ],
-            "Claude Socrates",
-        ),
-        Provider::Grok => (
-            "cursor-agent",
-            &[
-                "--mode",
-                "ask",
-                "--sandbox",
-                "enabled",
-                "--trust",
-                "--model",
-                "cursor-grok-4.5-high",
-                "--print",
-                "--output-format",
-                "stream-json",
-            ],
-            "Cursor/Grok Socrates",
-        ),
-    };
-    runner
-        .run(
-            &runner.home.join(".local/bin").join(name),
-            args,
             input,
-            label,
+            "Claude Socrates",
             Duration::from_secs(240),
         )
         .await
@@ -740,6 +727,60 @@ mod tests {
                     .is_ok_and(|choice| choice == expected)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_reviewer_holds_before_cursor_spawn_and_starts_claude_without_tools() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["cursor-agent", "claude"] {
+            let path = bin.join(name);
+            std::fs::write(
+                &path,
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > argv\n/bin/cat > input\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let dir = private_review_dir().unwrap();
+        let runner = Runner {
+            home: home.path(),
+            cwd: dir.path(),
+        };
+        let input = b"Inert review fixture.";
+        let grok = parse_route(
+            br#"{"reviewer":"grok","reason":"primary_exhausted"}"#,
+            RouteObservation::ClaudeExhausted,
+        )
+        .unwrap();
+        let err = launch(grok, &runner, input).await.err().unwrap();
+        assert!(err.contains("verified tool-free mode"), "{err}");
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+
+        let output = launch(Provider::Claude, &runner, input).await.unwrap();
+        assert!(output.status.success());
+        let args = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "-p",
+                "--agent",
+                "socrates",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--permission-mode",
+                "dontAsk",
+                "--no-session-persistence",
+                "--output-format",
+                "json",
+            ]
+        );
+        assert_eq!(std::fs::read(dir.path().join("input")).unwrap(), input);
     }
 
     #[test]

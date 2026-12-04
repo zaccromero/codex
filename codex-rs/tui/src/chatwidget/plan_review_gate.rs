@@ -55,7 +55,7 @@ fn external_restriction(text: &str) -> ExternalRestriction {
             static REVIEWER_ONLY: std::sync::LazyLock<Option<regex_lite::Regex>> =
                 std::sync::LazyLock::new(|| {
                     regex_lite::Regex::new(
-                    r"^(?:please )?(?:(?:do not|don t|never|avoid|skip|no|refuse|refrain from) (?:(?:use|using|consult|consulting|contact|contacting|the) )?(?:socrates|claude|cursor|grok|(?:external |independent )?review(?:er|ers)?)|(?:do not|don t|never) (?:send|submit|share) (?:it|(?:the|this|my|our) (?:plan|page|proposal|draft)) (?:to|with) (?:socrates|claude|cursor|grok|the (?:external |independent )?reviewer))$"
+                    r"^(?:please )?(?:(?:do not|don t|never|avoid|skip|no|refuse|refrain from) (?:(?:use|using|consult|consulting|contact|contacting|the) )?(?:(?:socrates|claude|cursor|grok)(?: review)?|(?:external |independent )?review(?:er|ers)?)|(?:do not|don t|never) (?:send|submit|share) (?:it|(?:the|this|my|our) (?:plan|page|proposal|draft)) (?:to|with) (?:socrates|claude|cursor|grok|the (?:external |independent )?reviewer))$"
                 ).ok()
                 });
             let provider_only = REVIEWER_ONLY
@@ -152,10 +152,7 @@ fn restricts_external_clause(clause: &str) -> bool {
             let after = &tokens[index + 1..];
             // A product being designed may need to work without a network. A directive
             // restricting the agent's own network access still blocks both external calls.
-            let product_capability = word == "without"
-                && before
-                    .last()
-                    .is_some_and(|w| matches!(*w, "works" | "operates" | "runs" | "functions"));
+            let product_capability = word == "without" && describes_product_operation(before);
             let page_creation = matches!(after, ["create" | "creating" | "make" | "making", "a", "page", ..] | ["create" | "creating" | "make" | "making", "a", "new", "page", ..])
                 // A second action can carry a separate restriction.
                 && !after.iter().any(|w| matches!(*w, "and" | "or" | "then"));
@@ -204,6 +201,56 @@ fn restricts_external_clause(clause: &str) -> bool {
         {
             return true;
         }
+    }
+    false
+}
+
+/// Recognize a product specification such as “an editor that must work without network access”.
+/// A direction to the planner itself (“you must work without network access”) remains a refusal.
+fn describes_product_operation(before: &[&str]) -> bool {
+    let Some((verb, subject)) = before.split_last() else {
+        return false;
+    };
+    if !matches!(
+        *verb,
+        "work" | "works" | "operate" | "operates" | "run" | "runs" | "function" | "functions"
+    ) {
+        return false;
+    }
+    let subject = match subject {
+        [
+            subject @ ..,
+            "must" | "should" | "can" | "could" | "would" | "will",
+        ]
+        | [subject @ .., "needs" | "has", "to"] => subject,
+        subject => subject,
+    };
+    let subject = subject
+        .strip_suffix(&["that"])
+        .or_else(|| subject.strip_suffix(&["which"]))
+        .unwrap_or(subject);
+    if let Some((noun, modifiers)) = subject.split_last() {
+        return !matches!(
+            *noun,
+            "you"
+                | "we"
+                | "i"
+                | "it"
+                | "this"
+                | "agent"
+                | "agents"
+                | "assistant"
+                | "review"
+                | "reviewer"
+                | "socrates"
+                | "claude"
+                | "grok"
+                | "codex"
+                | "cursor"
+                | "plan"
+        ) && modifiers
+            .iter()
+            .any(|word| matches!(*word, "an" | "a" | "the" | "our" | "my" | "this"));
     }
     false
 }
