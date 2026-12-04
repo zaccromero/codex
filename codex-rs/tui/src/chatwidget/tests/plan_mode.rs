@@ -1778,13 +1778,17 @@ fn begin_review_turn(chat: &mut ChatWidget, turn: &str, plan: &str) {
     handle_turn_completed(chat, turn, None);
 }
 
+fn take_native_review(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+) -> Option<uuid::Uuid> {
+    std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
+        AppEvent::PlanReview(plan_review_gate::Event::Start(id)) => Some(id),
+        _ => None,
+    })
+}
+
 fn next_native_review(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>) -> uuid::Uuid {
-    std::iter::from_fn(|| rx.try_recv().ok())
-        .find_map(|event| match event {
-            AppEvent::PlanReview(plan_review_gate::Event::Start(id)) => Some(id),
-            _ => None,
-        })
-        .expect("expected the native review request")
+    take_native_review(rx).expect("expected the native review request")
 }
 
 fn review_card_shown(chat: &ChatWidget) -> bool {
@@ -2188,7 +2192,9 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
         }
         complete_user_message(&mut chat, "explicit", EXISTING_ONLY);
         begin_review_turn(&mut chat, "renewed", REVISED_PLAN);
-        let id = next_native_review(&mut events);
+        let id = take_native_review(&mut events).unwrap_or_else(|| {
+            panic!("expected the same bound Page after reauthorizing: {restriction}")
+        });
         assert!(
             matches!(chat.advance_plan_review(Event::Start(id)),Some(Work::Review {page:Some(page),..}) if page == REVIEW_PAGE)
         );
@@ -2210,7 +2216,8 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
         let (mut chat, mut events, mut ops) = page_review_widget().await;
         complete_user_message(&mut chat, "owner", allowed);
         begin_review_turn(&mut chat, "review", REVISED_PLAN);
-        let id = next_native_review(&mut events);
+        let id = take_native_review(&mut events)
+            .unwrap_or_else(|| panic!("expected review of the designated Page for: {allowed}"));
         assert!(
             matches!(chat.advance_plan_review(Event::Start(id)),Some(Work::Review {page:Some(page),..}) if page == REVIEW_PAGE)
         );

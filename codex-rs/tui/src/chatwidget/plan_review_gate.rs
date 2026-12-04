@@ -370,9 +370,24 @@ fn requests_new_page(text: &str) -> bool {
             regex_lite::Regex::new(r"\b(?:create|make|start) (?:me )?(?:(?:a|the) )?(?:new )?(?:private )?(?:plan )?page\b").ok()
         },
     );
-    CREATE
-        .as_ref()
-        .is_some_and(|pattern| pattern.is_match(&words(text)))
+    let Some(pattern) = CREATE.as_ref() else {
+        return false;
+    };
+    text.split(['.', '!', '?', ';', ',', '\n']).any(|sentence| {
+        words(sentence).split(" but ").any(|clause| {
+            pattern.find_iter(clause).any(|matched| {
+                let prefix = &clause[..matched.start()];
+                // A negated create verb cannot replace an already designated Page.
+                // This includes "Do not make the Page public" and "Don't create a new Page".
+                !prefix.split_whitespace().any(|w| {
+                    matches!(
+                        w,
+                        "not" | "never" | "no" | "without" | "avoid" | "skip" | "prevent" | "t"
+                    )
+                })
+            })
+        })
+    })
 }
 
 fn generic_page_creation(text: &str) -> bool {
