@@ -86,6 +86,8 @@ impl ChatWidget {
     // Raw reasoning uses the same flow as summarized reasoning
 
     pub(super) fn on_task_started(&mut self) {
+        self.invalidate_plan_review();
+        self.plan_review_gate.live_plan_turn = None;
         self.status_state.program_status_after_turn =
             crate::terminal_program_status::ProgramStatus::Idle;
         self.bottom_pane.dismiss_composer_sparkle();
@@ -275,15 +277,23 @@ impl ChatWidget {
             return;
         }
 
-        self.open_plan_implementation_prompt();
+        use crate::app_server_session::NativePlanPages;
+        match self.native_plan_pages {
+            NativePlanPages::VerifiedLocal => self.start_plan_review(),
+            NativePlanPages::UnverifiedLocal => {
+                self.hold_plan("the selected local daemon could not be verified")
+            }
+            NativePlanPages::Standard => self.open_plan_implementation_prompt(None),
+        }
     }
 
-    pub(super) fn open_plan_implementation_prompt(&mut self) {
+    pub(super) fn open_plan_implementation_prompt(&mut self, review_id: Option<uuid::Uuid>) {
         let default_mask = collaboration_modes::default_mode_mask(self.model_catalog.as_ref());
         let context_usage_label = self.plan_implementation_context_usage_label();
 
         self.bottom_pane
             .show_selection_view(plan_implementation::selection_view_params(
+                review_id,
                 default_mask,
                 self.transcript.latest_proposed_plan_markdown.as_deref(),
                 context_usage_label.as_deref(),

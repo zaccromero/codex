@@ -240,6 +240,7 @@ async fn run_control_socket_acceptor(
                 websocket_writer,
                 websocket_reader,
                 transport_event_tx,
+                super::ConnectionOrigin::LocalDaemonSocket,
                 negotiated_compression,
             )
             .await;

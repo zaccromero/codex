@@ -364,7 +364,12 @@ impl ChatWidget {
                     from_replay,
                 );
             }
-            ThreadItemPayload::Plan { text, .. } => self.on_plan_item_completed(text),
+            ThreadItemPayload::Plan { text, .. } => {
+                self.invalidate_plan_review();
+                self.plan_review_gate.live_plan_turn =
+                    (!from_replay && !text.trim().is_empty()).then(|| turn_id.clone());
+                self.on_plan_item_completed(text);
+            }
             ThreadItemPayload::Reasoning {
                 id,
                 summary,
@@ -399,7 +404,10 @@ impl ChatWidget {
                 status: codex_app_server_protocol::McpToolCallStatus::InProgress,
                 ..
             } => self.on_mcp_tool_call_started(item),
-            item @ ThreadItemPayload::McpToolCall { .. } => self.on_mcp_tool_call_completed(item),
+            item @ ThreadItemPayload::McpToolCall { .. } => {
+                self.observe_plan_page_tool(&item, &turn_id);
+                self.on_mcp_tool_call_completed(item);
+            }
             ThreadItemPayload::WebSearch(item) => {
                 self.on_web_search_begin(item.id.clone());
                 self.on_web_search_end(

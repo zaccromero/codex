@@ -1642,6 +1642,14 @@ impl App {
                 self.chat_widget.handle_thread_session(session);
             }
         }
+        if matches!(
+            presentation,
+            ThreadAttachPresentation::SessionLineage
+                | ThreadAttachPresentation::SessionLineageAfterClear
+        ) || !turns.is_empty()
+        {
+            self.chat_widget.require_plan_owner_history();
+        }
         let should_buffer_initial_replay = !turns.is_empty();
         let replayed_final_items = realtime_delivery::completed_agent_items_from_turns(&turns);
         let replayed_voice_texts = realtime_delivery::replayed_voice_texts_from_turns(&turns);
@@ -1932,6 +1940,9 @@ impl App {
             } else {
                 self.chat_widget.handle_thread_session(session);
             }
+            self.chat_widget.require_plan_owner_history();
+        } else if !snapshot.turns.is_empty() {
+            self.chat_widget.require_plan_owner_history();
         }
         let retained_assistant_captions =
             self.prepare_realtime_transcript_replay(replayed_voice_texts);

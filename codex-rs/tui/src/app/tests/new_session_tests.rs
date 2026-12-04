@@ -532,6 +532,7 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_implementation_reads_approved_plan_file_in_fresh_session() -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    app.chat_widget.native_plan_pages = crate::app_server_session::NativePlanPages::Standard;
     // Match the canonical CODEX_HOME used at launch.
     app.config.codex_home = app.config.codex_home.canonicalize()?;
     let model = responses::start_mock_server().await;
@@ -651,6 +652,7 @@ async fn assert_plan_implementation_with_unavailable_attachment(
     oversized: bool,
 ) -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    app.chat_widget.native_plan_pages = crate::app_server_session::NativePlanPages::Standard;
     let model = responses::start_mock_server().await;
     let response = responses::mount_sse_once(&model, responses::sse_completed("implemented")).await;
     let attachments = app.config.codex_home.join("attachments");
@@ -1930,5 +1932,68 @@ async fn cloud_switch_wait_displays_pending_submission_hint() -> Result<()> {
             .trim(),
         @"Connecting to Cloud…"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_implementation_fresh_thread_inherits_the_owners_page_restrictions() -> Result<()> {
+    use crate::chatwidget::plan_review_gate::PlanPageRestrictions;
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let model = responses::start_mock_server().await;
+    let response = responses::mount_sse_once(&model, responses::sse_completed("implemented")).await;
+    app_test_support::MockResponsesConfig::new(&model.uri())
+        .with_root_config("project_doc_max_bytes = 0")
+        .write(app.config.codex_home.as_path())?;
+    let workspace = tempdir()?;
+    app.config = app
+        .rebuild_config_for_cwd(workspace.path().canonicalize()?)
+        .await?;
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let source = server.start_thread(&app.config).await?;
+    let source_id = source.session.thread_id;
+    app.enqueue_primary_thread_session(source.session, source.turns)
+        .await?;
+    let limits = PlanPageRestrictions {
+        no_writes: true,
+        no_creation: true,
+        ..Default::default()
+    };
+    app.chat_widget.inherit_plan_page_restrictions(limits);
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    Box::pin(app.implement_plan_in_fresh_session(
+        &mut tui,
+        &mut server,
+        "Use the synthetic fixture.".into(),
+    ))
+    .await?;
+    let fresh = app.chat_widget.thread_id().expect("fresh thread");
+    assert_ne!(fresh, source_id);
+    assert_eq!(app.chat_widget.plan_page_restrictions(), limits);
+    while let Ok(event) = events.try_recv() {
+        if matches!(
+            event,
+            AppEvent::SubmitThreadOp { .. } | AppEvent::CodexOp(_)
+        ) {
+            Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+        }
+    }
+    super::safety_buffering::wait_for_turn_completed(&mut app, &mut server, fresh).await;
+    let request = response.single_request();
+    let messages = request.inputs_of_type("message");
+    let user = messages
+        .iter()
+        .find(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .to_string()
+                    .contains("Keep Plan Pages read-only.")
+        })
+        .expect("restrictions in destination thread history");
+    assert!(
+        user["content"]
+            .to_string()
+            .contains("Do not create a new Page.")
+    );
+    server.shutdown().await?;
     Ok(())
 }

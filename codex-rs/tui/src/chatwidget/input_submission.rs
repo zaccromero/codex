@@ -555,6 +555,7 @@ impl ChatWidget {
             self.bottom_pane.clear_pending_questions();
         }
         self.dismiss_backend_banner_for_new_turn();
+        self.observe_plan_user_text(&submitted_message.text, None);
         self.note_realtime_typed_input(&submitted_message.text);
         if render_in_history {
             self.input_queue.user_turn_pending_start = true;

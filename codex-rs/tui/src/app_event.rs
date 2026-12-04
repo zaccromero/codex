@@ -66,7 +66,6 @@ use codex_app_server_protocol::AskForApproval;
 use codex_config::types::ApprovalsReviewer;
 use codex_features::Feature;
 use codex_plugin::PluginCapabilitySummary;
-use codex_protocol::config_types::CollaborationModeMask;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_realtime_webrtc::StartedRealtimeWebrtcSession;
 
@@ -783,6 +782,15 @@ pub(crate) enum AppEvent {
     ImplementPlanInFreshSession {
         plan: String,
     },
+
+    /// Submit the original implementation action on an upstream picker.
+    SubmitUserMessageWithMode {
+        text: String,
+        collaboration_mode: codex_protocol::config_types::CollaborationModeMask,
+    },
+
+    /// Native Socrates task, receipt validation, and receipt-bound selection.
+    PlanReview(crate::chatwidget::plan_review_gate::Event),
 
     /// Open the resume picker inside the running TUI session.
     OpenResumePicker,
@@ -1788,12 +1796,6 @@ pub(crate) enum AppEvent {
 
     /// Open the custom prompt option from the review popup.
     OpenReviewCustomPrompt,
-
-    /// Submit a user message with an explicit collaboration mask.
-    SubmitUserMessageWithMode {
-        text: String,
-        collaboration_mode: CollaborationModeMask,
-    },
 
     /// Open the approval popup.
     FullScreenApprovalRequest(ApprovalRequest),

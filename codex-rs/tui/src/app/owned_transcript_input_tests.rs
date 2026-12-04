@@ -4,17 +4,22 @@ use super::tests::attach_thread;
 use super::*;
 use crate::app::tests::make_test_app_with_channels;
 use crate::app_command::AppCommand as Op;
+use crate::chatwidget::plan_review_gate::Check;
+use crate::chatwidget::plan_review_gate::Choice;
+use crate::chatwidget::plan_review_gate::Event;
+use crate::chatwidget::plan_review_gate::Work;
 use crate::chatwidget::tests::helpers::normalize_snapshot_paths;
 use crate::chatwidget::tests::helpers::render_bottom_popup;
 use crate::history_cell::HistoryRenderMode;
 use crate::history_cell::PlainHistoryCell;
+use crate::plan_review::Receipt;
+use crate::plan_review::ReviewOutcome;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartedNotification;
 use codex_app_server_protocol::UserInput;
-use codex_protocol::config_types::ModeKind;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEvent;
 use crossterm::event::MouseEventKind;
@@ -248,12 +253,14 @@ fn screen(tui: &tui::Tui) -> String {
 }
 
 fn complete_plan_turn(app: &mut App) {
+    let thread_id = ThreadId::new();
+    attach_thread(app, thread_id);
     app.chat_widget
         .set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
     app.chat_widget.set_collaboration_mask(
         crate::collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
     );
-    let thread_id = ThreadId::new().to_string();
+    let thread_id = thread_id.to_string();
     let turn = Turn {
         id: "plan-turn".into(),
         root_turn_id: None,
@@ -270,6 +277,21 @@ fn complete_plan_turn(app: &mut App) {
             thread_id: thread_id.clone(),
             turn: turn.clone(),
         }),
+        ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+            thread_id.clone(),
+            turn.id.clone(),
+            ThreadItemPayload::UserMessage {
+                id: "owner".into(),
+                client_id: None,
+                content: vec![UserInput::Text {
+                    text: "Update https://chatgpt.com/space/page_11111111111111111111111111111111"
+                        .into(),
+                    text_elements: vec![],
+                }],
+            },
+            None,
+            0,
+        )),
         ServerNotification::ItemCompleted(ItemCompletedNotification::new(
             thread_id.clone(),
             turn.id.clone(),
@@ -293,6 +315,28 @@ fn complete_plan_turn(app: &mut App) {
         app.chat_widget
             .handle_server_notification(notification, /*replay_kind*/ None);
     }
+    assert!(!app.chat_widget.has_active_modal());
+}
+
+// This fixture supplies the reviewer and Page readback at their typed response boundaries.
+fn complete_picker_review(app: &mut App, id: uuid::Uuid) {
+    let Some(Work::Review {
+        thread, text, page, ..
+    }) = app.chat_widget.advance_plan_review(Event::Start(id))
+    else {
+        panic!("missing review request");
+    };
+    let receipt = Receipt::for_test(thread, page, Some(1), &text);
+    assert!(matches!(
+        app.chat_widget
+            .advance_plan_review(Event::Reviewed(id, Ok(ReviewOutcome::Passed(receipt)))),
+        Some(Work::Check {
+            kind: Check::Display,
+            ..
+        })
+    ));
+    app.chat_widget
+        .advance_plan_review(Event::Checked(id, Check::Display, Ok(())));
     assert!(app.chat_widget.has_active_modal());
 }
 
@@ -307,15 +351,17 @@ fn pointer_event(kind: MouseEventKind, column: u16, row: u16) -> TuiEvent {
 
 #[tokio::test]
 async fn plan_menu_allows_transcript_wheel_scrolling_and_keeps_keyboard_ownership() -> Result<()> {
-    for close in [KeyCode::Esc, KeyCode::Enter] {
-        let (mut app, mut events, _operations) = make_test_app_with_channels().await;
+    for choice in [None, Some(Choice::Current), Some(Choice::Fresh)] {
+        let (mut app, mut events, mut operations) = make_test_app_with_channels().await;
         let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
         tui.set_owned_screen(/*owned*/ true)?;
         let size = tui.terminal.size()?;
         complete_plan_turn(&mut app);
         while let Ok(event) = events.try_recv() {
-            if matches!(event, AppEvent::InsertHistoryCell(_)) {
+            if let AppEvent::PlanReview(Event::Start(id)) = event {
+                complete_picker_review(&mut app, id);
+            } else if matches!(event, AppEvent::InsertHistoryCell(_)) {
                 app.handle_event(&mut tui, &mut server, event).await?;
             }
         }
@@ -344,7 +390,10 @@ async fn plan_menu_allows_transcript_wheel_scrolling_and_keeps_keyboard_ownershi
             }
         }
         let scrolled = screen(&tui);
-        if close == KeyCode::Esc {
+        if choice.is_none() {
+            let clock = regex_lite::Regex::new(r"(?m)^  Worked for [^\n]+$")?;
+            let scrolled =
+                clock.replace_all(&scrolled, "  Worked for [duration] • [completion time]");
             insta::assert_snapshot!("plan_prompt_scrolled", scrolled);
         }
         for (key, selected) in [(KeyCode::PageDown, "› 3."), (KeyCode::PageUp, "› 1.")] {
@@ -364,33 +413,85 @@ async fn plan_menu_allows_transcript_wheel_scrolling_and_keeps_keyboard_ownershi
             );
         }
         while events.try_recv().is_ok() {}
+        if choice == Some(Choice::Fresh) {
+            app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Down.into()))
+                .await?;
+        }
+        let close = if choice.is_some() {
+            KeyCode::Enter
+        } else {
+            KeyCode::Esc
+        };
         app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(close.into()))
             .await?;
-        assert!(!app.chat_widget.has_active_modal());
         assert!(!app.transcript_view.is_following());
-        let mut follows = 0;
-        let mut submissions = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            match event {
-                AppEvent::FollowTranscript => follows += 1,
-                AppEvent::SubmitUserMessageWithMode {
-                    text,
-                    collaboration_mode,
-                } => {
-                    submissions.push((text, collaboration_mode.mode));
-                }
-                _ => {}
-            }
-        }
-        let expected = if close == KeyCode::Enter {
-            (
-                1,
-                vec![("Implement the plan.".to_string(), Some(ModeKind::Default))],
-            )
-        } else {
-            (0, Vec::new())
+        let mut submissions = || {
+            std::iter::from_fn(|| operations.try_recv().ok())
+                .filter(|op| matches!(op, Op::UserTurn { .. }))
+                .count()
         };
-        assert_eq!((follows, submissions), expected);
+        assert_eq!(submissions(), 0);
+        let selections: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::PlanReview(Event::Select(id, choice)) => Some((id, choice)),
+                AppEvent::ImplementPlanInFreshSession { .. }
+                | AppEvent::SubmitUserMessageWithMode { .. } => {
+                    panic!("reviewed picker issued an unchecked implementation request")
+                }
+                _ => None,
+            })
+            .collect();
+        if let Some(expected) = choice {
+            let [(id, selected)] = selections.as_slice() else {
+                panic!("expected exactly one native selection");
+            };
+            assert_eq!(*selected, expected);
+            assert!(
+                app.chat_widget.has_active_modal(),
+                "Enter must leave the view for Select to consume"
+            );
+            let check = Check::Accept(expected);
+            assert!(matches!(
+                app.chat_widget.advance_plan_review(Event::Select(*id, *selected)),
+                Some(Work::Check { id: current, kind, .. }) if current == *id && kind == check
+            ));
+            assert!(
+                !app.chat_widget.has_active_modal(),
+                "Select consumes the native picker"
+            );
+            assert_eq!(
+                submissions(),
+                0,
+                "selection must wait for the Page readback"
+            );
+            let work = app
+                .chat_widget
+                .advance_plan_review(Event::Checked(*id, check, Ok(())));
+            match expected {
+                Choice::Current => {
+                    assert!(work.is_none());
+                    assert_eq!(submissions(), 1);
+                }
+                Choice::Fresh => {
+                    let Some(Work::ImplementFresh(plan)) = work else {
+                        panic!("expected a reviewed fresh-session plan");
+                    };
+                    assert_eq!(
+                        plan,
+                        (1..=40)
+                            .map(|row| format!("- Plan step {row:02}\n"))
+                            .collect::<String>()
+                    );
+                    assert_eq!(submissions(), 0);
+                }
+            }
+        } else {
+            assert!(selections.is_empty());
+            assert!(
+                !app.chat_widget.has_active_modal(),
+                "Escape must dismiss the picker immediately"
+            );
+        }
         tui.set_owned_screen(/*owned*/ false)?;
         server.shutdown().await?;
     }
@@ -407,7 +508,9 @@ async fn plan_menu_allows_transcript_selection_and_copy_but_respects_popup_bound
     let size = tui.terminal.size()?;
     complete_plan_turn(&mut app);
     while let Ok(event) = events.try_recv() {
-        if matches!(event, AppEvent::InsertHistoryCell(_)) {
+        if let AppEvent::PlanReview(Event::Start(id)) = event {
+            complete_picker_review(&mut app, id);
+        } else if matches!(event, AppEvent::InsertHistoryCell(_)) {
             app.handle_event(&mut tui, &mut server, event).await?;
         }
     }

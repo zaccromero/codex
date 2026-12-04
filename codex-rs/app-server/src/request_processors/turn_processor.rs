@@ -97,6 +97,21 @@ pub(crate) struct TurnRequestProcessor {
     turn_cost_worker: Option<crate::turn_cost_worker::TurnCostWorkerHandle>,
 }
 
+fn take_native_plan_page_enrollment(
+    macos: bool,
+    origin: crate::transport::ConnectionOrigin,
+    client: Option<&str>,
+    context: &mut HashMap<String, AdditionalContextEntry>,
+) -> bool {
+    let marker = context.remove(codex_protocol::turn_input::NATIVE_PLAN_PAGE_CONTEXT_KEY);
+    crate::transport::native_plan_page_client(macos, origin, client)
+        && marker.is_some_and(|entry| {
+            entry.kind == AdditionalContextKind::Application
+                && entry.name.is_none()
+                && entry.value == "1"
+        })
+}
+
 fn map_additional_context(
     additional_context: Option<HashMap<String, AdditionalContextEntry>>,
 ) -> BTreeMap<String, CoreAdditionalContextEntry> {
@@ -172,6 +187,7 @@ impl TurnRequestProcessor {
         &self,
         request_id: ConnectionRequestId,
         params: TurnStartParams,
+        origin: crate::transport::ConnectionOrigin,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
@@ -179,6 +195,7 @@ impl TurnRequestProcessor {
         self.turn_start_inner(
             request_id,
             params,
+            origin,
             app_server_client_name,
             app_server_client_version,
         )
@@ -579,6 +596,7 @@ impl TurnRequestProcessor {
         &self,
         request_id: ConnectionRequestId,
         params: TurnStartParams,
+        origin: crate::transport::ConnectionOrigin,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
     ) -> Result<TurnStartResponse, JSONRPCErrorError> {
@@ -634,7 +652,14 @@ impl TurnRequestProcessor {
             return Err(error);
         }
         // Validate before changing the thread's live MCP policy.
-        let additional_context = map_additional_context(params.additional_context);
+        let mut context = params.additional_context.unwrap_or_default();
+        let native_plan_pages = take_native_plan_page_enrollment(
+            cfg!(target_os = "macos"),
+            origin,
+            app_server_client_name.as_deref(),
+            &mut context,
+        );
+        let additional_context = map_additional_context(Some(context));
         additional_context
             .values()
             .try_for_each(CoreAdditionalContextEntry::validate)
@@ -724,6 +749,7 @@ impl TurnRequestProcessor {
                 TurnInputRequest::new(input)
                     .with_thread_settings(thread_settings)
                     .on_start(TurnStartOptions {
+                        native_plan_pages,
                         turn_trigger: params.turn_trigger,
                         parent_turn_id: params.parent_turn_id,
                         root_turn_id: params.root_turn_id,
@@ -1615,5 +1641,121 @@ impl TurnRequestProcessor {
             raw_events_enabled,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod native_plan_page_tests {
+    use super::*;
+    use crate::transport::ConnectionOrigin;
+    use codex_protocol::turn_input::NATIVE_PLAN_PAGE_CONTEXT_KEY;
+
+    #[test]
+    fn native_plan_page_marker_requires_local_transport_and_never_enters_prompt_context() {
+        use ConnectionOrigin::*;
+        for (macos, origin, client, value, kind, expected) in [
+            (
+                true,
+                InProcess,
+                "codex-tui",
+                Some("1"),
+                AdditionalContextKind::Application,
+                true,
+            ),
+            (
+                true,
+                LocalDaemonSocket,
+                "codex-tui",
+                Some("1"),
+                AdditionalContextKind::Application,
+                true,
+            ),
+            (
+                false,
+                InProcess,
+                "codex-tui",
+                Some("1"),
+                AdditionalContextKind::Application,
+                false,
+            ),
+            (
+                true,
+                LocalDaemonSocket,
+                "codex-tui",
+                None,
+                AdditionalContextKind::Application,
+                false,
+            ),
+            (
+                true,
+                LocalDaemonSocket,
+                "another-client",
+                Some("1"),
+                AdditionalContextKind::Application,
+                false,
+            ),
+            (
+                true,
+                WebSocket,
+                "codex-tui",
+                Some("1"),
+                AdditionalContextKind::Application,
+                false,
+            ),
+            (
+                true,
+                RemoteControl,
+                "codex-tui",
+                Some("1"),
+                AdditionalContextKind::Application,
+                false,
+            ),
+            (
+                true,
+                Stdio,
+                "codex-tui",
+                Some("1"),
+                AdditionalContextKind::Application,
+                false,
+            ),
+            (
+                true,
+                InProcess,
+                "codex-tui",
+                Some("0"),
+                AdditionalContextKind::Application,
+                false,
+            ),
+            (
+                true,
+                InProcess,
+                "codex-tui",
+                Some("1"),
+                AdditionalContextKind::Untrusted,
+                false,
+            ),
+        ] {
+            let unrelated = AdditionalContextEntry {
+                kind: AdditionalContextKind::Application,
+                name: None,
+                value: "original context".into(),
+            };
+            let mut context = HashMap::from([("other".into(), unrelated.clone())]);
+            if let Some(value) = value {
+                context.insert(
+                    NATIVE_PLAN_PAGE_CONTEXT_KEY.into(),
+                    AdditionalContextEntry {
+                        kind,
+                        value: value.into(),
+                        name: None,
+                    },
+                );
+            }
+            assert_eq!(
+                take_native_plan_page_enrollment(macos, origin, Some(client), &mut context),
+                expected
+            );
+            assert_eq!(context, HashMap::from([("other".into(), unrelated)]));
+        }
     }
 }

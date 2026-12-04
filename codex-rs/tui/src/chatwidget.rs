@@ -325,6 +325,7 @@ use self::plugins::PluginInstallAuthFlowState;
 use self::plugins::PluginListFetchState;
 use self::plugins::PluginsCacheState;
 mod plan_implementation;
+pub(crate) mod plan_review_gate;
 use self::plan_implementation::PLAN_IMPLEMENTATION_TITLE;
 mod model_command;
 mod model_popup_state;
@@ -482,6 +483,7 @@ const DEFAULT_STATUS_LINE_ITEMS: [&str; 3] = ["model-with-reasoning", "current-d
 
 /// Common initialization parameters shared by all `ChatWidget` constructors.
 pub(crate) struct ChatWidgetInit {
+    pub(crate) native_plan_pages: crate::app_server_session::NativePlanPages,
     pub(crate) config: Config,
     pub(crate) local_settings: crate::local_settings::LocalSettings,
     pub(crate) frame_requester: FrameRequester,
@@ -531,6 +533,7 @@ pub(crate) enum ExternalEditorState {
 /// (which view gets Ctrl+C), while `ChatWidget` owns process-level decisions such as interrupting
 /// active work, arming the double-press quit shortcut, and requesting shutdown-first exit.
 pub(crate) struct ChatWidget {
+    pub(crate) native_plan_pages: crate::app_server_session::NativePlanPages,
     pub(crate) empty_state_animation:
         std::cell::RefCell<crate::empty_state_animation::EmptyStateAnimation>,
     pub(crate) daybreak_enabled: bool,
@@ -638,6 +641,7 @@ pub(crate) struct ChatWidget {
     last_unified_wait: Option<UnifiedExecWaitState>,
     unified_exec_wait_streak: Option<UnifiedExecWaitStreak>,
     turn_lifecycle: TurnLifecycleState,
+    plan_review_gate: plan_review_gate::Gate,
     safety_recourse: Option<safety_recourse::PendingRecourse>,
     realtime_conversation: RealtimeConversationUiState,
     realtime_conversation_available_for_thread: bool,
@@ -1358,19 +1362,28 @@ impl ChatWidget {
         from_replay: bool,
         turn_id: &str,
     ) {
-        if let Some(input) = realtime::realtime_delegation_input(items) {
+        let raw = Self::user_message_display_from_inputs(items);
+        // Observe the original envelope even when the transcript hides this delegation.
+        self.observe_plan_user_text(
+            plan_review_gate::page_scope_text(items, &raw.message),
+            Some(turn_id),
+        );
+        let projected;
+        let (items, display) = if let Some(input) = realtime::realtime_delegation_input(items) {
             if !from_replay && self.should_hide_realtime_delegation(turn_id) {
                 return;
             }
-            let input = realtime::realtime_delegation_display_text(input);
-            let projected = [UserInput::Text {
-                text: input,
+            projected = [UserInput::Text {
+                text: realtime::realtime_delegation_display_text(input),
                 text_elements: Vec::new(),
             }];
-            self.on_committed_user_message(&projected, client_id, from_replay, turn_id);
-            return;
-        }
-        let display = Self::user_message_display_from_inputs(items);
+            (
+                projected.as_slice(),
+                Self::user_message_display_from_inputs(&projected),
+            )
+        } else {
+            (items, raw)
+        };
         if from_replay {
             if self.review.is_review_mode {
                 return;

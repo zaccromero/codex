@@ -277,6 +277,9 @@ pub enum PromptCacheTtl {
     TwelveHours,
 }
 
+/// Host enrollment sent by a local TUI and consumed before turn context reaches the model.
+pub const NATIVE_PLAN_PAGE_CONTEXT_KEY: &str = "codex_local_plan_page";
+
 /// Options for the new-turn branch of a submission.
 ///
 /// Core only records these options when input starts a turn. When input steers,
@@ -285,6 +288,8 @@ pub enum PromptCacheTtl {
 /// child input, Core also compares root lineage to detect ambiguity.
 #[derive(Clone, Debug, Default)]
 pub struct TurnStartOptions {
+    /// Local Mac TUI enrollment authenticated by the app server for this turn.
+    pub native_plan_pages: bool,
     /// Source classification for this request. Recorded on new turns and captured
     /// as input provenance when steering, without changing the active turn's trigger.
     pub turn_trigger: Option<String>,

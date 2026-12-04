@@ -1360,6 +1360,13 @@ client_request_definitions! {
         response: v2::McpServerEventStreamStopResponse,
     },
 
+    #[experimental("planPage/read")]
+    PlanPageRead => "planPage/read" {
+        params: v2::PlanPageReadParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::PlanPageReadResponse,
+    },
+
     McpServerToolCall => "mcpServer/tool/call" {
         params: v2::McpServerToolCallParams,
         serialization: thread_id(params.thread_id),

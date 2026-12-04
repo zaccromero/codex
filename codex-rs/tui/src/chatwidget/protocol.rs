@@ -502,6 +502,9 @@ impl ChatWidget {
                 }
                 self.last_non_retry_error = None;
                 let completion = self.completion_cell(&notification.turn, replay_kind);
+                if replay_kind.is_none() && !live_turn {
+                    self.plan_review_gate.live_plan_turn = None;
+                }
                 self.on_task_complete(
                     last_agent_message.map(|(_, text)| text.to_owned()),
                     completion,

@@ -143,6 +143,7 @@ async fn websocket_upgrade_handler(
                 websocket_writer,
                 websocket_reader,
                 state.transport_event_tx,
+                ConnectionOrigin::WebSocket,
                 compression,
             )
             .await;
@@ -206,6 +207,7 @@ pub(crate) async fn run_websocket_connection<M, SinkError, StreamError>(
     websocket_writer: impl futures::sink::Sink<M, Error = SinkError> + Send + 'static,
     websocket_reader: impl futures::stream::Stream<Item = Result<M, StreamError>> + Send + 'static,
     transport_event_tx: mpsc::Sender<TransportEvent>,
+    origin: ConnectionOrigin,
     compression: WebSocketCompression,
 ) where
     M: AppServerWebSocketMessage + Send + 'static,
@@ -235,7 +237,7 @@ pub(crate) async fn run_websocket_connection<M, SinkError, StreamError>(
     if transport_event_tx
         .send(TransportEvent::ConnectionOpened {
             connection_id,
-            origin: ConnectionOrigin::WebSocket,
+            origin,
             auth: None,
             writer: writer_tx,
             disconnect_sender: Some(disconnect_token.clone()),

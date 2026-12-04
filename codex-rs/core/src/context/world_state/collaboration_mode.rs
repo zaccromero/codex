@@ -30,6 +30,8 @@ impl CollaborationModeState {
         messages: ResolvedCollaborationModeMessages<'_>,
         update_plan_enabled: bool,
         custom_model_catalog: bool,
+        native_plan_pages: bool,
+        custom_catalog_url: bool,
     ) -> Self {
         let catalog_instructions = match collaboration_mode.mode {
             ModeKind::Default => messages.default,
@@ -44,7 +46,7 @@ impl CollaborationModeState {
                 .clone()
                 .filter(|instructions| !instructions.is_empty())
         });
-        let instructions = instructions.map(|instructions| {
+        let mut instructions = instructions.map(|instructions| {
             if update_plan_enabled {
                 return instructions;
             }
@@ -65,6 +67,29 @@ impl CollaborationModeState {
                 instructions
             }
         });
+        // Model catalog prompts take precedence over the bundled preset. Extend the
+        // resolved instructions so the native picker and the model agree on what
+        // constitutes authoring the draft. Explicit custom prompts keep their policy.
+        if collaboration_mode.mode == ModeKind::Plan
+            && native_plan_pages
+            && !custom_model_catalog
+            && !custom_catalog_url
+            && collaboration_mode
+                .settings
+                .developer_instructions
+                .as_deref()
+                .is_none_or(|configured| {
+                    configured
+                        == ResolvedModelMessages::bundled()
+                            .collaboration_modes()
+                            .plan
+                            .text()
+                })
+            && let Some(text) = instructions.as_mut().filter(|text| !text.is_empty())
+        {
+            text.push_str("\n\n");
+            text.push_str(include_str!("../../../assets/agent/tui_plan_page.md").trim_end());
+        }
         // Keep an empty-state snapshot so removing instructions clears retained history only once.
         let fragment = CollaborationModeInstructions {
             instructions: instructions.clone().unwrap_or_default(),

@@ -22,6 +22,14 @@ pub(crate) async fn connect(target: &AppServerTarget) -> color_eyre::Result<AppS
         AppServerTarget::Embedded => {
             color_eyre::eyre::bail!("embedded sessions have no remote connection");
         }
+        #[cfg(target_os = "macos")]
+        AppServerTarget::LocalDaemon { endpoint, .. } => {
+            let client = codex_app_server_client::RemoteAppServerClient::connect_mac_daemon(
+                crate::remote_app_server_connect_args(endpoint.clone()),
+            )
+            .await?;
+            Ok(AppServerClient::Remote(client))
+        }
         #[cfg(windows)]
         AppServerTarget::LocalDaemon {
             endpoint: RemoteAppServerEndpoint::UnixSocket { socket_path },
@@ -46,8 +54,10 @@ pub(crate) async fn connect(target: &AppServerTarget) -> color_eyre::Result<AppS
                 .await?;
             Ok(AppServerClient::Remote(app_server))
         }
-        AppServerTarget::LocalDaemon { endpoint, .. } | AppServerTarget::Remote { endpoint } => {
+        #[cfg(not(target_os = "macos"))]
+        AppServerTarget::LocalDaemon { endpoint, .. } => {
             connect_remote_app_server(endpoint.clone()).await
         }
+        AppServerTarget::Remote { endpoint } => connect_remote_app_server(endpoint.clone()).await,
     }
 }

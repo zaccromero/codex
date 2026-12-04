@@ -1749,6 +1749,7 @@ impl MessageProcessor {
                     .turn_start(
                         request_id.clone(),
                         params,
+                        session.origin,
                         app_server_client_name.clone(),
                         client_version.clone(),
                     )
@@ -1867,6 +1868,19 @@ impl MessageProcessor {
                 Ok(Some(
                     codex_app_server_protocol::McpServerEventStreamStopResponse {}.into(),
                 ))
+            }
+            ClientRequest::PlanPageRead { params, .. } => {
+                if crate::transport::native_plan_page_client(
+                    cfg!(target_os = "macos"),
+                    session.origin,
+                    app_server_client_name.as_deref(),
+                ) {
+                    self.mcp_processor.read_plan_page(&request_id, params).await
+                } else {
+                    Err(invalid_request(
+                        "Plan Page review requires a local Mac TUI connection",
+                    ))
+                }
             }
             ClientRequest::McpServerToolCall { params, .. } => {
                 self.mcp_processor

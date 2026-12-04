@@ -164,6 +164,7 @@ struct RemoteServerMetadata {
 }
 
 pub struct RemoteAppServerClient {
+    verified_local_daemon: bool,
     command_tx: mpsc::Sender<RemoteClientCommand>,
     event_rx: mpsc::UnboundedReceiver<AppServerEvent>,
     pending_events: VecDeque<AppServerEvent>,
@@ -198,6 +199,31 @@ impl RemoteAppServerClient {
             ));
         }
         Self::connect_with_policy(args, SocketPeerPolicy::NonElevatedCurrentUser).await
+    }
+
+    /// Connect to the private endpoint used by the daemon when discovery proves its identity.
+    /// An unverified alias may still carry an ordinary session, without Page-review privileges.
+    #[cfg(target_os = "macos")]
+    pub async fn connect_mac_daemon(mut args: RemoteAppServerConnectArgs) -> IoResult<Self> {
+        let verified_path = match &args.endpoint {
+            RemoteAppServerEndpoint::UnixSocket { socket_path } => {
+                crate::verified_local_daemon_socket(socket_path.as_path())
+                    .ok()
+                    .flatten()
+            }
+            _ => None,
+        };
+        let verified = verified_path.is_some();
+        if let Some(socket_path) = verified_path {
+            args.endpoint = RemoteAppServerEndpoint::UnixSocket { socket_path };
+        }
+        let mut client = Self::connect(args).await?;
+        client.verified_local_daemon = verified;
+        Ok(client)
+    }
+
+    pub fn verified_local_daemon(&self) -> bool {
+        self.verified_local_daemon
     }
 
     async fn connect_with_policy(
@@ -525,6 +551,7 @@ impl RemoteAppServerClient {
         });
 
         Ok(Self {
+            verified_local_daemon: false,
             command_tx,
             event_rx,
             pending_events: pending_events.into(),
@@ -603,6 +630,7 @@ impl RemoteAppServerClient {
 
     pub async fn shutdown(self) -> IoResult<()> {
         let Self {
+            verified_local_daemon: _,
             command_tx,
             event_rx,
             pending_events: _pending_events,
@@ -1090,6 +1118,7 @@ mod tests {
             let _ = delivered_tx.send(result);
         });
         let client = RemoteAppServerClient {
+            verified_local_daemon: false,
             command_tx,
             event_rx,
             pending_events: VecDeque::new(),
