@@ -1362,20 +1362,25 @@ impl ChatWidget {
         from_replay: bool,
         turn_id: &str,
     ) {
-        if let Some(input) = realtime::realtime_delegation_input(items) {
+        let delegated = realtime::realtime_delegation_input(items);
+        let projected;
+        let items = if let Some(input) = delegated {
             if !from_replay && self.should_hide_realtime_delegation(turn_id) {
                 return;
             }
-            let input = realtime::realtime_delegation_display_text(input);
-            let projected = [UserInput::Text {
-                text: input,
+            projected = [UserInput::Text {
+                text: realtime::realtime_delegation_display_text(input),
                 text_elements: Vec::new(),
             }];
-            self.on_committed_user_message(&projected, client_id, from_replay, turn_id);
-            return;
-        }
+            projected.as_slice()
+        } else {
+            items
+        };
         let display = Self::user_message_display_from_inputs(items);
-        self.observe_plan_user_text(&display.message, Some(turn_id));
+        // A delegated suggestion can appear in the transcript, but only its owner sets Page scope.
+        if delegated.is_none() {
+            self.observe_plan_user_text(&display.message, Some(turn_id));
+        }
         if from_replay {
             if self.review.is_review_mode {
                 return;

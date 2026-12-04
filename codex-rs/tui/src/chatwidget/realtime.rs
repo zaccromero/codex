@@ -216,6 +216,10 @@ pub(crate) fn realtime_delegation_input(items: &[UserInput]) -> Option<&str> {
     if !text_elements.is_empty() {
         return None;
     }
+    realtime_delegation_text(text)
+}
+
+pub(super) fn realtime_delegation_text(text: &str) -> Option<&str> {
     let body = text
         .trim()
         .strip_prefix("<realtime_delegation>")

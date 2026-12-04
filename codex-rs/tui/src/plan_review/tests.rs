@@ -271,7 +271,7 @@ async fn fresh_page_review_uses_only_current_text_and_closes_the_cycle_after_rea
         },
     )
     .await;
-    assert!(stale.is_err());
+    assert!(matches!(stale, Ok(ReviewOutcome::MetadataAdvanced)));
     assert_eq!(reads.get(), 2);
     let history = load_review_history(home.path(), thread, page).unwrap();
     assert_eq!(history.open, [finding.clone()]);
@@ -304,6 +304,61 @@ async fn fresh_page_review_uses_only_current_text_and_closes_the_cycle_after_rea
     let history = load_review_history(home.path(), thread, page).unwrap();
     assert!(history.open.is_empty() && history.rejected.is_empty());
     assert!(history.discard_closed_packet(None, &mut vec![sha256(first.as_bytes())]));
+}
+
+#[tokio::test]
+async fn during_review_only_unchanged_bytes_can_trigger_an_automatic_recheck() {
+    use std::cell::Cell;
+    use std::future::ready;
+
+    let home = tempfile::tempdir().unwrap();
+    let finding = Finding {
+        id: "acceptance".into(),
+        severity: "P1".into(),
+        description: "Specify acceptance.".into(),
+    };
+    for (sequence, final_text, adverse) in [
+        (2, "same", true),
+        (2, "different", false),
+        (0, "same", false),
+    ] {
+        let thread = ThreadId::new();
+        let reads = Cell::new(0);
+        let verdict = review_with(
+            home.path().to_owned(),
+            thread,
+            Some("page".into()),
+            "same".into(),
+            vec![],
+            |_| {
+                let previous = reads.replace(reads.get() + 1);
+                ready(Ok(if previous == 0 {
+                    (1, "same".to_owned())
+                } else {
+                    (sequence, final_text.to_owned())
+                }))
+            },
+            |_, _, _| {
+                ready(Ok(if adverse {
+                    vec![finding.clone()]
+                } else {
+                    vec![]
+                }))
+            },
+        )
+        .await;
+        assert_eq!(reads.get(), 2);
+        if adverse {
+            assert!(
+                matches!(verdict, Ok(ReviewOutcome::Rejected(items)) if items.as_slice() == std::slice::from_ref(&finding))
+            );
+            let history = load_review_history(home.path(), thread, "page").unwrap();
+            assert_eq!(history.open.as_slice(), std::slice::from_ref(&finding));
+            assert_eq!(history.rejected, [sha256(b"same")]);
+        } else {
+            assert!(verdict.is_err());
+        }
+    }
 }
 
 /// Exercise the production journal and exact-readback path with a local inert reviewer.
@@ -345,6 +400,4 @@ fn page_freshness_distinguishes_metadata_updates_from_edited_or_older_revisions(
             "{sequence}: {text}"
         );
     }
-    assert!(ensure_same_page_revision(&receipt, 7, "saved").is_ok());
-    assert!(ensure_same_page_revision(&receipt, 8, "saved").is_err());
 }

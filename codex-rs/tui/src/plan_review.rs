@@ -84,6 +84,7 @@ impl Receipt {
 #[derive(Debug, Clone)]
 pub(crate) enum ReviewOutcome {
     Passed(Receipt),
+    MetadataAdvanced,
     Rejected(Vec<Finding>),
 }
 
@@ -336,12 +337,14 @@ where
     let id = revision.page_id().ok_or("Missing saved Page ID.")?;
     let checked = read(id.to_owned())
         .await
-        .and_then(|(sequence, text)| ensure_same_page_revision(&revision, sequence, &text));
-    if let Err(error) = checked {
-        if !blockers.is_empty() {
-            return Ok(ReviewOutcome::Rejected(journal.prior()));
-        }
-        return Err(error);
+        .and_then(|(sequence, text)| compare_page_revision(&revision, sequence, &text));
+    match checked {
+        Ok(PageFreshness::Current) => {}
+        _ if !blockers.is_empty() => return Ok(ReviewOutcome::Rejected(journal.prior())),
+        // A later sequence with identical bytes requires a new independent verdict.
+        // Keep the pending journal and prior obligations until that revision passes.
+        Ok(PageFreshness::MetadataAdvanced) => return Ok(ReviewOutcome::MetadataAdvanced),
+        Err(error) => return Err(error),
     }
     // The native verdict explicitly accounted for every prior blocker; the
     // successful readback identifies the exact revision on which it did so.
@@ -357,15 +360,6 @@ where
 pub(crate) enum PageFreshness {
     Current,
     MetadataAdvanced,
-}
-
-fn ensure_same_page_revision(receipt: &Receipt, sequence: u64, text: &str) -> Result<(), String> {
-    match compare_page_revision(receipt, sequence, text)? {
-        PageFreshness::Current => Ok(()),
-        PageFreshness::MetadataAdvanced => {
-            Err("The saved Page changed. Socrates must review the current revision.".into())
-        }
-    }
 }
 
 pub(crate) async fn revalidate(

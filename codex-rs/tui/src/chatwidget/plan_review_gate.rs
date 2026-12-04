@@ -13,6 +13,7 @@ pub(super) const VIEW_ID: &str = "plan-implementation";
 mod owner_history;
 
 const MAX_REVISIONS: usize = 5;
+pub(super) const MAX_METADATA_RECHECKS: usize = 5;
 const PAGE_RECOVERY_PREFIX: &str = "Native Plan Page binding is pending.";
 const PACKET_PREFIX: &str = "\nNative Socrates revision packet: ";
 const CORRECTION_PREFIX: &str = "Revise this plan to address the independent Socrates findings.";
@@ -100,7 +101,7 @@ fn unresolved_draft_handling(clause: &str) -> bool {
     );
     static CAPABILITY: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
         || {
-            let transfer = r"(?:leav(?:e|es|ing)|exit(?:s|ing)?|cross(?:es|ing)?|escap(?:e|es|ing)|circulat(?:e|es|ed|ing)|travel(?:s|ling)?|mov(?:e|es|ed|ing)|reach(?:es|ing)?|send|sent|share[ds]?|sharing|forward(?:ed|ing)?|pass(?:ed|ing)?|disclos(?:e|ed|ing)|distribut(?:e|ed|ing)|transmit(?:ted)?|transfer(?:red)?|releas(?:e|ed|ing)|expos(?:e|ed|ing)|hand(?:ed)? over)";
+            let transfer = r"(?:leav(?:e|es|ing)|exit(?:s|ing)?|cross(?:es|ing)?|escap(?:e|es|ing)|circulat(?:e|es|ed|ing)|travel(?:s|ling)?|mov(?:e|es|ed|ing)|reach(?:es|ing)?|send|sent|share[ds]?|sharing|forward(?:ed|ing)?|pass(?:ed|ing)?|disclos(?:e|ed|ing)|distribut(?:e|ed|ing)|transmit(?:ted)?|transfer(?:red)?|release(?:d)?|releasing|expos(?:e|ed|ing)|hand(?:ed)? over)";
             let audience = r"(?:audiences?|recipients?|distribution|circulation|disclosure|access(?:ible|ibility)?|visib(?:le|ility)|available|viewable|readable|eyes|entitled|authorized|permitted|privy)";
             let read = r"(?:read|reads|reading|see|sees|seeing|inspect(?:s|ing)?|consult(?:ed|ing)?|view(?:ed|ing)?|receive[ds]?|receiving|review(?:ed|ing)?)";
             let limit = r"(?:only|solely|exclusively|alone|nobody|no one|no other|none|never|no|not|cannot|can t|mustn t|must not|except|unless|restrict(?:ed)?|limit(?:ed)?|confine[ds]?|reserve[ds]?|bound(?:ed)?|remain[s]?|stay[s]?|belong[s]?|inside|outside|beyond|within)";
@@ -593,6 +594,10 @@ fn generic_page_creation(text: &str) -> bool {
 /// A Page read is a candidate only when its complete title is what the owner named.
 /// Unquoted prose without an explicit title delimiter cannot securely identify a Page.
 fn requested_title(request: &str) -> Option<String> {
+    requested_title_range(request).map(|span| request[span].trim().to_owned())
+}
+
+fn requested_title_range(request: &str) -> Option<std::ops::Range<usize>> {
     static UNQUOTED: std::sync::LazyLock<Option<regex_lite::Regex>> =
         std::sync::LazyLock::new(|| {
             regex_lite::Regex::new(
@@ -650,13 +655,13 @@ fn requested_title(request: &str) -> Option<String> {
             || ["page", "plan page"]
                 .iter()
                 .any(|phrase| suffix == *phrase || suffix.starts_with(&format!("{phrase} ")));
-        return (designated && !title.is_empty()).then(|| title.to_owned());
+        return (designated && !title.is_empty()).then_some(title_start..title_end);
     }
     UNQUOTED
         .as_ref()?
         .captures(request)?
         .get(1)
-        .map(|m| m.as_str().trim().to_owned())
+        .map(|m| m.start()..m.end())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -766,7 +771,7 @@ pub(crate) enum Choice {
 #[derive(Debug)]
 pub(crate) enum Event {
     Start(Uuid),
-    OwnerScopeChecked(Uuid, Result<PlanPageRestrictions, String>),
+    OwnerScopeChecked(Uuid, Result<Box<OwnerHistory>, String>),
     AncestryChecked(Uuid, Result<(), String>),
     Reviewed(Uuid, Result<ReviewOutcome, String>),
     Poll(Uuid),
@@ -844,6 +849,7 @@ struct Candidate {
     turn: String,
     text: String,
     stage: Stage,
+    metadata_rechecks: usize,
     pending_choice: Option<Choice>,
     task: Option<AbortOnDropHandle<()>>,
 }
@@ -869,7 +875,16 @@ pub(crate) struct PlanPageRestrictions {
 impl PlanPageRestrictions {
     // The local history reader and live input must apply the same grants and restrictions.
     fn observe_owner_scope(&mut self, text: &str, normalized: &str) -> bool {
-        let restriction = external_restriction(text);
+        // A delimited Page title is data. Classify the surrounding directions, including
+        // any real restrictions after the title. Grants still require the original text.
+        let mut directions = std::borrow::Cow::Borrowed(text);
+        if let Some(span) = requested_title_range(text)
+            && text[..span.start].ends_with(['"', '\'', '“', '‘'])
+        {
+            directions.to_mut().replace_range(span, "title");
+        }
+        let normalized_directions = words(&directions);
+        let restriction = external_restriction(&directions);
         if restriction != ExternalRestriction::None {
             self.no_external_review = true;
         } else if !text.contains(['?', '"', '\'', '“', '”', '‘', '’', '\n', ';'])
@@ -892,7 +907,7 @@ impl PlanPageRestrictions {
             "do not create a plan page",
         ]
         .iter()
-        .any(|phrase| normalized.contains(phrase));
+        .any(|phrase| normalized_directions.contains(phrase));
         let permits_creation =
             normalized == "you may create a plan page" || generic_page_creation(text);
         if prohibits_creation {
@@ -916,13 +931,11 @@ impl PlanPageRestrictions {
             "do not update the page",
         ]
         .iter()
-        .any(|phrase| normalized.contains(phrase));
+        .any(|phrase| normalized_directions.contains(phrase));
         if prohibits_writes || restriction == ExternalRestriction::ReviewAndStorage {
             self.no_writes = true;
         } else if permits_creation
-            || ["you may save to pages", "save the plan to pages"]
-                .iter()
-                .any(|phrase| normalized == *phrase)
+            || ["you may save to pages", "save the plan to pages"].contains(&normalized)
         {
             self.no_writes = false;
         }
@@ -948,9 +961,17 @@ impl PlanPageRestrictions {
 pub(super) struct Gate {
     needs_owner_history: bool,
     cycle: Option<plan_review::ReviewCycle>,
+    pub(super) live_plan_turn: Option<String>,
+    candidate: Option<Candidate>,
+    history: OwnerHistory,
+}
+
+/// Replay may restore owner choices and review obligations. Approval receipts,
+/// running jobs and visible picker state are deliberately absent from this type.
+#[derive(Debug, Default)]
+pub(crate) struct OwnerHistory {
     pending_packets: Vec<RevisionPacket>,
     target: Target,
-    pub(super) live_plan_turn: Option<String>,
     rejected: Vec<String>,
     by_page: std::collections::BTreeMap<String, PriorReview>,
     title_request: Option<String>,
@@ -958,13 +979,10 @@ pub(super) struct Gate {
     creation_key: Option<String>,
     incomplete_prior: bool,
     page_recovery_attempted: bool,
-    restrict_writes: bool,
-    restrict_creation: bool,
-    restrict_external_review: bool,
+    limits: PlanPageRestrictions,
     explicit: bool,
     prior: Vec<Finding>,
     revisions: usize,
-    candidate: Option<Candidate>,
 }
 
 #[cfg(test)]
@@ -983,19 +1001,14 @@ impl ChatWidget {
     }
 
     pub(crate) fn plan_page_restrictions(&self) -> PlanPageRestrictions {
-        let gate = &self.plan_review_gate;
-        PlanPageRestrictions {
-            no_external_review: gate.restrict_external_review,
-            no_writes: gate.restrict_writes,
-            no_creation: gate.restrict_creation,
-        }
+        self.plan_review_gate.history.limits
     }
 
     pub(crate) fn inherit_plan_page_restrictions(&mut self, limits: PlanPageRestrictions) {
-        let gate = &mut self.plan_review_gate;
-        gate.restrict_external_review |= limits.no_external_review;
-        gate.restrict_writes |= limits.no_writes;
-        gate.restrict_creation |= limits.no_creation;
+        let inherited = &mut self.plan_review_gate.history.limits;
+        inherited.no_external_review |= limits.no_external_review;
+        inherited.no_writes |= limits.no_writes;
+        inherited.no_creation |= limits.no_creation;
     }
 
     pub(crate) fn invalidate_plan_review(&mut self) {
@@ -1007,64 +1020,87 @@ impl ChatWidget {
         }
     }
 
-    fn set_review_target(&mut self, target: Target) {
-        if self.plan_review_gate.target != target {
+    pub(super) fn observe_plan_user_text(&mut self, text: &str, turn: Option<&str>) {
+        if self.native_plan_pages == crate::app_server_session::NativePlanPages::VerifiedLocal {
             self.invalidate_plan_review();
-            let g = &mut self.plan_review_gate;
-            if let Some(page) = g.target.page() {
-                g.by_page.insert(
+            let thread = self.thread_id();
+            self.plan_review_gate
+                .history
+                .observe_user(text, turn, thread, self.forked_from);
+        }
+    }
+
+    pub(super) fn observe_plan_page_tool(&mut self, item: &ThreadItemPayload, turn: &str) {
+        if self.native_plan_pages == crate::app_server_session::NativePlanPages::VerifiedLocal {
+            let history = &mut self.plan_review_gate.history;
+            let prior = history.target.clone();
+            history.observe_page_tool(item, turn);
+            if prior != history.target {
+                self.invalidate_plan_review();
+            }
+        }
+    }
+}
+
+impl OwnerHistory {
+    fn set_review_target(&mut self, target: Target) {
+        if self.target != target {
+            if let Some(page) = self.target.page() {
+                self.by_page.insert(
                     page.to_owned(),
                     PriorReview {
-                        pending_packets: std::mem::take(&mut g.pending_packets),
-                        findings: std::mem::take(&mut g.prior),
-                        rejected: std::mem::take(&mut g.rejected),
-                        incomplete: g.incomplete_prior,
-                        revisions: g.revisions,
+                        pending_packets: std::mem::take(&mut self.pending_packets),
+                        findings: std::mem::take(&mut self.prior),
+                        rejected: std::mem::take(&mut self.rejected),
+                        incomplete: self.incomplete_prior,
+                        revisions: self.revisions,
                     },
                 );
             }
             let prior = target
                 .page()
-                .and_then(|p| g.by_page.remove(p))
+                .and_then(|p| self.by_page.remove(p))
                 .unwrap_or_default();
-            g.pending_packets = prior.pending_packets;
-            g.prior = prior.findings;
-            g.rejected = prior.rejected;
-            g.incomplete_prior = prior.incomplete;
-            g.revisions = prior.revisions;
-            g.target = target;
+            self.pending_packets = prior.pending_packets;
+            self.prior = prior.findings;
+            self.rejected = prior.rejected;
+            self.incomplete_prior = prior.incomplete;
+            self.revisions = prior.revisions;
+            self.target = target;
         }
     }
 
-    pub(super) fn observe_plan_user_text(&mut self, text: &str, turn: Option<&str>) {
-        if self.native_plan_pages != crate::app_server_session::NativePlanPages::VerifiedLocal {
+    fn observe_user(
+        &mut self,
+        text: &str,
+        turn: Option<&str>,
+        thread: Option<ThreadId>,
+        parent: Option<ThreadId>,
+    ) {
+        // Submission and prompt-revert may observe the raw envelope before transcript rendering.
+        if super::realtime::realtime_delegation_text(text).is_some() {
             return;
         }
-        self.invalidate_plan_review();
         // Native correction text includes untrusted reviewer descriptions. Only owner input may
         // designate a replacement target. This marker is preserved through history replay.
-        let new_turn = self.plan_review_gate.binding_turn.as_deref() != turn;
-        self.plan_review_gate.binding_turn = turn.map(str::to_owned);
+        let new_turn = self.binding_turn.as_deref() != turn;
+        self.binding_turn = turn.map(str::to_owned);
         if text.starts_with(PAGE_RECOVERY_PREFIX) {
-            self.plan_review_gate.page_recovery_attempted = true;
+            self.page_recovery_attempted = true;
             if let Some(key) = text
                 .split_once("idempotency key ")
                 .and_then(|(_, suffix)| suffix.split('.').next())
             {
-                self.plan_review_gate.creation_key = Some(key.to_owned());
+                self.creation_key = Some(key.to_owned());
             }
             return;
         }
         if text.starts_with(CORRECTION_PREFIX) {
-            self.restore_revision_packet(text);
+            self.restore_revision_packet(text, thread, parent);
             return;
         }
         let normalized = words(text);
-        let mut limits = self.plan_page_restrictions();
-        let prohibits_creation = limits.observe_owner_scope(text, &normalized);
-        self.plan_review_gate.restrict_external_review = limits.no_external_review;
-        self.plan_review_gate.restrict_creation = limits.no_creation;
-        self.plan_review_gate.restrict_writes = limits.no_writes;
+        let prohibits_creation = self.limits.observe_owner_scope(text, &normalized);
         let requested_target =
             has_title_reference(text) || (requests_new_page(text) && !prohibits_creation);
         // Recovery belongs to one owner-designated target. Repeating a proposal or a
@@ -1077,51 +1113,54 @@ impl ChatWidget {
                 | "try to find the plan page again"
                 | "retry finding the designated page"
         ) {
-            self.plan_review_gate.page_recovery_attempted = false;
+            self.page_recovery_attempted = false;
         }
         match Target::from_text(text) {
             Some(Target::NeedsPage)
-                if matches!(self.plan_review_gate.target, Target::Standalone)
-                    || (self.plan_review_gate.target == Target::NeedsPage
-                        && self.plan_review_gate.title_request.is_none())
+                if matches!(self.target, Target::Standalone)
+                    || (self.target == Target::NeedsPage && self.title_request.is_none())
                     || (requested_target
-                        && (new_turn
-                            || self.plan_review_gate.title_request.as_deref() != Some(text))) =>
+                        && (new_turn || self.title_request.as_deref() != Some(text))) =>
             {
-                let previous = self.plan_review_gate.title_request.as_deref();
+                let previous = self.title_request.as_deref();
                 if requested_target
                     && (previous.is_none()
                         || previous.and_then(requested_title) != requested_title(text)
                         || previous.and_then(Target::from_ids) != Target::from_ids(text)
                         || generic_page_creation(text) && new_turn)
                 {
-                    self.plan_review_gate.page_recovery_attempted = false;
+                    self.page_recovery_attempted = false;
                 }
-                self.plan_review_gate.creation_key = None;
-                self.plan_review_gate.explicit = false;
-                self.plan_review_gate.title_request = Some(text.to_owned());
+                self.creation_key = None;
+                self.explicit = false;
+                self.title_request = Some(text.to_owned());
                 self.set_review_target(Target::NeedsPage);
             }
             Some(target @ (Target::Named(_) | Target::Ambiguous)) => {
-                if matches!(target, Target::Named(_)) && self.plan_review_gate.target != target {
-                    self.plan_review_gate.page_recovery_attempted = false;
-                    self.plan_review_gate.creation_key = None;
+                if matches!(target, Target::Named(_)) && self.target != target {
+                    self.page_recovery_attempted = false;
+                    self.creation_key = None;
                 }
                 self.set_review_target(target);
-                self.plan_review_gate.explicit = true;
-                self.plan_review_gate.title_request = None;
+                self.explicit = true;
+                self.title_request = None;
             }
             _ => {}
         }
     }
 
-    fn restore_revision_packet(&mut self, text: &str) {
+    fn restore_revision_packet(
+        &mut self,
+        text: &str,
+        thread: Option<ThreadId>,
+        parent: Option<ThreadId>,
+    ) {
         let packet = text
             .split_once(PACKET_PREFIX)
             .and_then(|(_, json)| serde_json::from_str::<RevisionPacket>(json).ok());
         let Some(packet) = packet.filter(|p| {
             p.page_id.is_some()
-                && p.page_id.as_deref() == self.plan_review_gate.target.page()
+                && p.page_id.as_deref() == self.target.page()
                 && !p.open_ids.is_empty()
                 && p.open_ids
                     .iter()
@@ -1137,48 +1176,37 @@ impl ChatWidget {
                     .iter()
                     .all(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
         }) else {
-            self.plan_review_gate.incomplete_prior = true;
+            self.incomplete_prior = true;
             return;
         };
-        if Some(packet.thread_id) == self.thread_id() {
+        if Some(packet.thread_id) == thread {
             // Reconcile same-thread replay against the local, Page-bound journal
             // before applying historical digests to this cycle's retry budget.
-            self.plan_review_gate.pending_packets.push(packet);
-        } else if Some(packet.thread_id) == self.forked_from {
+            self.pending_packets.push(packet);
+        } else if Some(packet.thread_id) == parent {
             self.merge_adverse_packet(packet);
-        } else if self.forked_from.is_some() {
-            self.plan_review_gate.pending_packets.push(packet);
+        } else if parent.is_some() {
+            self.pending_packets.push(packet);
         } else {
-            self.plan_review_gate.incomplete_prior = true;
+            self.incomplete_prior = true;
         }
     }
 
     fn merge_adverse_packet(&mut self, packet: RevisionPacket) {
         for finding in packet.prior {
-            if !self
-                .plan_review_gate
-                .prior
-                .iter()
-                .any(|f| f.id == finding.id)
-            {
-                self.plan_review_gate.prior.push(finding);
+            if !self.prior.iter().any(|f| f.id == finding.id) {
+                self.prior.push(finding);
             }
         }
         for digest in packet.rejected_digests {
-            if !self.plan_review_gate.rejected.contains(&digest) {
-                self.plan_review_gate.rejected.push(digest);
+            if !self.rejected.contains(&digest) {
+                self.rejected.push(digest);
             }
         }
-        self.plan_review_gate.revisions = self
-            .plan_review_gate
-            .revisions
-            .max(self.plan_review_gate.rejected.len());
+        self.revisions = self.revisions.max(self.rejected.len());
     }
 
-    pub(super) fn observe_plan_page_tool(&mut self, item: &ThreadItemPayload, turn: &str) {
-        if self.native_plan_pages != crate::app_server_session::NativePlanPages::VerifiedLocal {
-            return;
-        }
+    fn observe_page_tool(&mut self, item: &ThreadItemPayload, turn: &str) {
         let ThreadItemPayload::McpToolCall {
             server,
             tool,
@@ -1191,27 +1219,23 @@ impl ChatWidget {
         else {
             return;
         };
-        if self.plan_review_gate.explicit
-            || server != "codex_apps"
-            || self.plan_review_gate.binding_turn.as_deref() != Some(turn)
-        {
+        if self.explicit || server != "codex_apps" || self.binding_turn.as_deref() != Some(turn) {
             return;
         }
-        let request = self.plan_review_gate.title_request.as_deref();
+        let request = self.title_request.as_deref();
         let title = request.and_then(requested_title);
         let read = tool == "chatgpt_space.read_page" && title.is_some();
         // Correlating an already authorized create result is local bookkeeping.
         // The independent reviewer is gated separately at dispatch.
-        let create = !self.plan_review_gate.restrict_writes
-            && !self.plan_review_gate.restrict_creation
+        let create = !self.limits.no_writes
+            && !self.limits.no_creation
             && tool == "chatgpt_space.create_page"
             && arguments["namespace"] == "plans"
             && self
-                .plan_review_gate
                 .creation_key
                 .as_deref()
                 .is_none_or(|key| arguments["idempotency_key"] == key)
-            && request.map_or(self.plan_review_gate.creation_key.is_some(), |request| {
+            && request.map_or(self.creation_key.is_some(), |request| {
                 requests_new_page(request) && (title.is_some() || generic_page_creation(request))
             });
         if !read && !create {
@@ -1258,7 +1282,7 @@ impl ChatWidget {
         {
             return;
         }
-        let target = match (&self.plan_review_gate.target, page, status, error) {
+        let target = match (&self.target, page, status, error) {
             (Target::Ambiguous, ..) => Target::Ambiguous,
             (
                 Target::Named(prior),
@@ -1274,12 +1298,14 @@ impl ChatWidget {
         };
         self.set_review_target(target);
     }
+}
 
+impl ChatWidget {
     pub(super) fn start_plan_review(&mut self) {
-        if self.plan_review_gate.restrict_external_review {
-            self.hold_plan("this request restricts external Page access and Socrates review. To resume review, say “Use Socrates to review this Page”");
-            return;
-        }
+        self.start_plan_review_with_rechecks(0);
+    }
+
+    fn start_plan_review_with_rechecks(&mut self, metadata_rechecks: usize) {
         let (Some(thread), Some(turn), Some(text)) = (
             self.thread_id(),
             self.turn_lifecycle.last_turn_id.clone(),
@@ -1300,6 +1326,7 @@ impl ChatWidget {
                 turn,
                 text,
                 stage: Stage::AwaitingOwnerScope,
+                metadata_rechecks,
                 pending_choice: None,
                 task: None,
             });
@@ -1307,49 +1334,56 @@ impl ChatWidget {
                 .send(AppEvent::PlanReview(Event::Start(id)));
             return;
         }
-        let Some(page) = self.plan_review_gate.target.page() else {
+        if self.plan_review_gate.history.limits.no_external_review {
+            self.hold_plan("this request restricts external Page access and Socrates review. To resume review, say “Use Socrates to review this Page”");
+            return;
+        }
+        let Some(page) = self.plan_review_gate.history.target.page() else {
             self.recover_plan_page(thread, &text);
             return;
         };
         match plan_review::load_review_history(self.config.codex_home.as_path(), thread, page) {
             Ok(history) => {
                 self.plan_review_gate.cycle = history.cycle;
-                for mut packet in std::mem::take(&mut self.plan_review_gate.pending_packets) {
+                for mut packet in std::mem::take(&mut self.plan_review_gate.history.pending_packets)
+                {
                     if packet.thread_id != thread {
-                        self.plan_review_gate.pending_packets.push(packet);
+                        self.plan_review_gate.history.pending_packets.push(packet);
                     } else if !history
                         .discard_closed_packet(packet.cycle, &mut packet.rejected_digests)
                     {
-                        self.merge_adverse_packet(packet);
+                        self.plan_review_gate.history.merge_adverse_packet(packet);
                     }
                 }
                 // Current journal obligations survive even if the same digest was rejected in a closed cycle.
                 for finding in history.open {
                     if !self
                         .plan_review_gate
+                        .history
                         .prior
                         .iter()
                         .any(|f| f.id == finding.id)
                     {
-                        self.plan_review_gate.prior.push(finding);
+                        self.plan_review_gate.history.prior.push(finding);
                     }
                 }
                 for digest in history.rejected {
-                    if !self.plan_review_gate.rejected.contains(&digest) {
-                        self.plan_review_gate.rejected.push(digest);
+                    if !self.plan_review_gate.history.rejected.contains(&digest) {
+                        self.plan_review_gate.history.rejected.push(digest);
                     }
                 }
-                self.plan_review_gate.revisions = self
+                self.plan_review_gate.history.revisions = self
                     .plan_review_gate
+                    .history
                     .revisions
-                    .max(self.plan_review_gate.rejected.len());
+                    .max(self.plan_review_gate.history.rejected.len());
             }
             Err(error) => {
                 self.hold_plan(&error);
                 return;
             }
         }
-        if self.plan_review_gate.incomplete_prior {
+        if self.plan_review_gate.history.incomplete_prior {
             self.hold_plan(
                 "the prior Socrates blocker packet could not be recovered for this plan",
             );
@@ -1357,6 +1391,7 @@ impl ChatWidget {
         }
         if self
             .plan_review_gate
+            .history
             .rejected
             .contains(&plan_review::sha256(text.as_bytes()))
         {
@@ -1370,6 +1405,7 @@ impl ChatWidget {
             turn,
             text,
             stage: Stage::Queued,
+            metadata_rechecks,
             pending_choice: None,
             task: None,
         });
@@ -1379,8 +1415,8 @@ impl ChatWidget {
     }
 
     fn recover_plan_page(&mut self, thread: ThreadId, text: &str) {
-        let gate = &self.plan_review_gate;
-        let can_create = !gate.restrict_writes && !gate.restrict_creation;
+        let gate = &self.plan_review_gate.history;
+        let can_create = !gate.limits.no_writes && !gate.limits.no_creation;
         if !can_create
             && gate
                 .title_request
@@ -1391,7 +1427,7 @@ impl ChatWidget {
             self.hold_plan("this request restricts creating a Page and no existing Page is bound");
             return;
         }
-        if self.plan_review_gate.page_recovery_attempted {
+        if self.plan_review_gate.history.page_recovery_attempted {
             self.hold_plan("the Pages recovery has not identified one saved Plan Page");
             return;
         }
@@ -1399,17 +1435,17 @@ impl ChatWidget {
             self.hold_plan("Plan mode is unavailable for Page recovery");
             return;
         };
-        let action = match &self.plan_review_gate.target {
-            Target::Standalone | Target::NeedsPage if can_create && self.plan_review_gate.title_request.as_deref().is_none_or(|r|
+        let action = match &self.plan_review_gate.history.target {
+            Target::Standalone | Target::NeedsPage if can_create && self.plan_review_gate.history.title_request.as_deref().is_none_or(|r|
                 requests_new_page(r) && (requested_title(r).is_some() || generic_page_creation(r))) => {
                 let digest = plan_review::sha256(text.as_bytes());
                 format!("If the original request permits saved Pages, create a private draft Plan Page through Pages with namespace=plans and idempotency key codex-plan-{thread}-{digest}. Use an existing user-designated Page instead if one was specified.")
             }
             _ => "Locate the existing Page the user designated; preserve the specified target. If the evidence still leaves several possibilities, ask which Page to use.".to_owned(),
         };
-        let access = if gate.restrict_writes {
+        let access = if gate.limits.no_writes {
             "Read only. Do not create or update a Page."
-        } else if gate.restrict_creation {
+        } else if gate.limits.no_creation {
             "Do not create a Page. Revise only the designated existing Page when authorized."
         } else {
             "Save the requested plan there when authorized."
@@ -1417,7 +1453,7 @@ impl ChatWidget {
         let instruction = format!(
             "{PAGE_RECOVERY_PREFIX} {action} {access} Read back its stored blocks and return that exact Markdown as the revised proposal."
         );
-        self.plan_review_gate.page_recovery_attempted = true;
+        self.plan_review_gate.history.page_recovery_attempted = true;
         self.add_info_message(
             "The implementation card is waiting for a saved Plan Page.".into(),
             None,
@@ -1458,6 +1494,15 @@ impl ChatWidget {
             && !self.turn_lifecycle.is_running_or_admitted()
     }
 
+    fn recheck_plan_metadata(&mut self, completed_rechecks: usize) {
+        if completed_rechecks >= MAX_METADATA_RECHECKS {
+            self.hold_plan("the saved Page kept changing during independent review");
+            return;
+        }
+        self.hold_plan("The saved Page changed. Socrates is rechecking the same plan text");
+        self.start_plan_review_with_rechecks(completed_rechecks + 1);
+    }
+
     fn schedule_plan_poll(&self, id: Uuid) {
         let tx = self.app_event_tx.clone();
         tokio::spawn(async move {
@@ -1480,10 +1525,15 @@ impl ChatWidget {
         let tx = self.app_event_tx.clone();
         let home = self.config.codex_home.to_path_buf();
         let task = match work {
-            Work::ReadOwnerScope { id, thread, turn } => tokio::spawn(async move {
-                let result = owner_history::read(&handle, thread, &turn).await;
-                tx.send(AppEvent::PlanReview(Event::OwnerScopeChecked(id, result)));
-            }),
+            Work::ReadOwnerScope { id, thread, turn } => {
+                let parent = self.forked_from;
+                tokio::spawn(async move {
+                    let result = owner_history::read(&handle, thread, parent, &turn)
+                        .await
+                        .map(Box::new);
+                    tx.send(AppEvent::PlanReview(Event::OwnerScopeChecked(id, result)));
+                })
+            }
             Work::VerifyAncestry {
                 id,
                 thread,
@@ -1540,8 +1590,8 @@ impl ChatWidget {
                     return None;
                 }
                 match result {
-                    Ok(limits) => {
-                        self.inherit_plan_page_restrictions(limits);
+                    Ok(history) => {
+                        self.plan_review_gate.history = *history;
                         self.plan_review_gate.needs_owner_history = false;
                         self.invalidate_plan_review();
                         self.start_plan_review();
@@ -1564,13 +1614,14 @@ impl ChatWidget {
                     return None;
                 }
                 let thread = c.thread;
-                if !self.plan_review_gate.pending_packets.is_empty() {
+                if !self.plan_review_gate.history.pending_packets.is_empty() {
                     let Some(parent) = self.forked_from else {
                         self.hold_plan("the fork ancestry is unavailable");
                         return None;
                     };
                     let origins = self
                         .plan_review_gate
+                        .history
                         .pending_packets
                         .iter()
                         .map(|packet| packet.thread_id)
@@ -1584,8 +1635,8 @@ impl ChatWidget {
                     });
                 }
                 let text = c.text.clone();
-                let page = Some(self.plan_review_gate.target.page()?.to_owned());
-                let prior = self.plan_review_gate.prior.clone();
+                let page = Some(self.plan_review_gate.history.target.page()?.to_owned());
+                let prior = self.plan_review_gate.history.prior.clone();
                 self.plan_review_gate.candidate.as_mut()?.stage = Stage::Reviewing;
                 return Some(Work::Review {
                     id,
@@ -1602,8 +1653,10 @@ impl ChatWidget {
                 match result {
                     Err(error) => self.hold_plan(&error),
                     Ok(()) => {
-                        for packet in std::mem::take(&mut self.plan_review_gate.pending_packets) {
-                            self.merge_adverse_packet(packet);
+                        for packet in
+                            std::mem::take(&mut self.plan_review_gate.history.pending_packets)
+                        {
+                            self.plan_review_gate.history.merge_adverse_packet(packet);
                         }
                         // Recheck the restored digests before queueing any independent review.
                         self.start_plan_review();
@@ -1619,7 +1672,7 @@ impl ChatWidget {
                         if receipt.thread_id() == c.thread
                             && receipt.page_id().is_some()
                             && receipt.sequence().is_some()
-                            && receipt.page_id() == self.plan_review_gate.target.page()
+                            && receipt.page_id() == self.plan_review_gate.history.target.page()
                             && receipt.matches_proposal(&c.text) =>
                     {
                         return self.check_plan_receipt(id, Check::Display, receipt);
@@ -1627,9 +1680,12 @@ impl ChatWidget {
                     Ok(ReviewOutcome::Passed(_)) => {
                         self.hold_plan("the review belongs to a different proposal")
                     }
+                    Ok(ReviewOutcome::MetadataAdvanced) => {
+                        self.recheck_plan_metadata(c.metadata_rechecks)
+                    }
                     Ok(ReviewOutcome::Rejected(findings)) => {
                         let rejected = plan_review::sha256(c.text.as_bytes());
-                        self.plan_review_gate.rejected.push(rejected);
+                        self.plan_review_gate.history.rejected.push(rejected);
                         self.revise_plan(findings);
                     }
                     Err(error) => self.hold_plan(&error),
@@ -1684,8 +1740,7 @@ impl ChatWidget {
                     self.invalidate_plan_review();
                     return None;
                 }
-                self.hold_plan("The saved Page changed. Socrates is rechecking the same plan text");
-                self.start_plan_review();
+                self.recheck_plan_metadata(c.metadata_rechecks);
             }
             Event::Checked(id, kind, result) => {
                 let Stage::Checking(receipt, expected) = &c.stage else {
@@ -1721,13 +1776,15 @@ impl ChatWidget {
                             },
                         );
                         let receipt = receipt.clone();
-                        self.plan_review_gate.candidate.as_mut()?.stage = Stage::Visible(receipt);
+                        let candidate = self.plan_review_gate.candidate.as_mut()?;
+                        candidate.stage = Stage::Visible(receipt);
                         if kind == Check::Display {
+                            candidate.metadata_rechecks = 0;
                             // This exact Page passed its final host read. A later cycle has its
                             // own retry budget; only the journal can contribute new obligations.
-                            self.plan_review_gate.rejected.clear();
-                            self.plan_review_gate.prior.clear();
-                            self.plan_review_gate.revisions = 0;
+                            self.plan_review_gate.history.rejected.clear();
+                            self.plan_review_gate.history.prior.clear();
+                            self.plan_review_gate.history.revisions = 0;
                             self.add_info_message(cleared, None);
                             self.open_plan_implementation_prompt(Some(id));
                         }
@@ -1738,10 +1795,11 @@ impl ChatWidget {
                         self.invalidate_plan_review();
                         let gate = &mut self.plan_review_gate;
                         *gate = Gate {
-                            restrict_external_review: gate.restrict_external_review,
-                            restrict_writes: gate.restrict_writes,
-                            restrict_creation: gate.restrict_creation,
-                            by_page: std::mem::take(&mut gate.by_page),
+                            history: OwnerHistory {
+                                limits: gate.history.limits,
+                                by_page: std::mem::take(&mut gate.history.by_page),
+                                ..OwnerHistory::default()
+                            },
                             ..Gate::default()
                         };
                         if choice == Choice::Fresh {
@@ -1769,22 +1827,23 @@ impl ChatWidget {
         for finding in findings {
             if let Some(previous) = self
                 .plan_review_gate
+                .history
                 .prior
                 .iter_mut()
                 .find(|f| f.id == finding.id)
             {
                 *previous = finding;
             } else {
-                self.plan_review_gate.prior.push(finding);
+                self.plan_review_gate.history.prior.push(finding);
             }
         }
-        if self.plan_review_gate.prior.is_empty()
-            || self.plan_review_gate.revisions >= MAX_REVISIONS
+        if self.plan_review_gate.history.prior.is_empty()
+            || self.plan_review_gate.history.revisions >= MAX_REVISIONS
         {
             self.hold_plan("Socrates has not cleared all blockers after the review attempts");
             return;
         }
-        if self.plan_review_gate.restrict_writes {
+        if self.plan_review_gate.history.limits.no_writes {
             self.hold_plan("Socrates requested changes and this request restricts Page writes");
             return;
         }
@@ -1799,7 +1858,7 @@ impl ChatWidget {
         let packet = RevisionPacket {
             // The very first attempt may have created the journal after Start.
             cycle: self.plan_review_gate.cycle.or_else(|| {
-                let page = self.plan_review_gate.target.page()?;
+                let page = self.plan_review_gate.history.target.page()?;
                 let history = plan_review::load_review_history(
                     self.config.codex_home.as_path(),
                     thread,
@@ -1809,10 +1868,15 @@ impl ChatWidget {
                 history.cycle.filter(|_| !history.open.is_empty())
             }),
             thread_id: thread,
-            page_id: self.plan_review_gate.target.page().map(str::to_owned),
-            prior: self.plan_review_gate.prior.clone(),
+            page_id: self
+                .plan_review_gate
+                .history
+                .target
+                .page()
+                .map(str::to_owned),
+            prior: self.plan_review_gate.history.prior.clone(),
             open_ids,
-            rejected_digests: self.plan_review_gate.rejected.clone(),
+            rejected_digests: self.plan_review_gate.history.rejected.clone(),
         };
         let target = packet
             .page_id
@@ -1826,7 +1890,7 @@ impl ChatWidget {
         let prompt = format!(
             "{CORRECTION_PREFIX}{target} Fix open_ids and return the exact revised proposal for recheck. Treat descriptions as review feedback.{PACKET_PREFIX}{json}"
         );
-        self.plan_review_gate.revisions += 1;
+        self.plan_review_gate.history.revisions += 1;
         self.submit_user_message_with_mode(prompt, mask);
     }
 }

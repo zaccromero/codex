@@ -2,9 +2,8 @@
 //! contains the first user message of a turn and would omit later owner steers.
 use super::CORRECTION_PREFIX;
 use super::ChatWidget;
+use super::OwnerHistory;
 use super::PAGE_RECOVERY_PREFIX;
-use super::PlanPageRestrictions;
-use super::words;
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::RequestId;
@@ -40,8 +39,9 @@ struct OwnerTurn {
 pub(super) async fn read(
     handle: &AppServerRequestHandle,
     thread: ThreadId,
+    parent: Option<ThreadId>,
     live_turn: &str,
-) -> Result<PlanPageRestrictions, String> {
+) -> Result<OwnerHistory, String> {
     let scan = async {
         let get_page = |cursor| async move {
             let response: HistoryPage = handle
@@ -59,7 +59,7 @@ pub(super) async fn read(
                 .map_err(|_| "Could not read the complete local owner instructions.".to_owned())?;
             Ok(response)
         };
-        scan(live_turn, get_page).await
+        scan(thread, parent, live_turn, get_page).await
     };
     tokio::time::timeout(Duration::from_secs(60), scan)
         .await
@@ -67,10 +67,12 @@ pub(super) async fn read(
 }
 
 async fn scan<F: std::future::Future<Output = Result<HistoryPage, String>>>(
+    thread: ThreadId,
+    parent: Option<ThreadId>,
     live_turn: &str,
     mut read_page: impl FnMut(Option<String>) -> F,
-) -> Result<PlanPageRestrictions, String> {
-    let mut limits = PlanPageRestrictions::default();
+) -> Result<OwnerHistory, String> {
+    let mut history = OwnerHistory::default();
     let mut cursor = None;
     let mut seen_cursors = HashSet::new();
     let mut seen_turns = HashSet::new();
@@ -90,14 +92,21 @@ async fn scan<F: std::future::Future<Output = Result<HistoryPage, String>>>(
             }
             reached_proposal = turn.id == live_turn;
             for item in turn.items {
-                if let ThreadItemPayload::UserMessage { content, .. } = item.payload {
-                    let text = ChatWidget::user_message_display_from_inputs(&content).message;
-                    if text.starts_with(CORRECTION_PREFIX) || text.starts_with(PAGE_RECOVERY_PREFIX)
-                    {
-                        continue;
+                match &item.payload {
+                    ThreadItemPayload::UserMessage { content, .. } => {
+                        if crate::chatwidget::realtime::realtime_delegation_input(content).is_some()
+                        {
+                            continue;
+                        }
+                        let text = ChatWidget::user_message_display_from_inputs(content).message;
+                        saw_owner |= !text.starts_with(CORRECTION_PREFIX)
+                            && !text.starts_with(PAGE_RECOVERY_PREFIX);
+                        history.observe_user(&text, Some(&turn.id), Some(thread), parent);
                     }
-                    saw_owner = true;
-                    limits.observe_owner_scope(&text, &words(&text));
+                    item @ ThreadItemPayload::McpToolCall { .. } => {
+                        history.observe_page_tool(item, &turn.id)
+                    }
+                    _ => {}
                 }
             }
         }
@@ -112,7 +121,7 @@ async fn scan<F: std::future::Future<Output = Result<HistoryPage, String>>>(
     if !saw_owner || !reached_proposal {
         return Err("The local owner history did not reach the current proposal.".to_owned());
     }
-    Ok(limits)
+    Ok(history)
 }
 
 #[cfg(test)]
@@ -127,9 +136,9 @@ mod tests {
         ]}], "nextCursor": next })
     }
 
-    async fn trace(pages: Vec<Value>) -> Result<PlanPageRestrictions, String> {
+    async fn trace(pages: Vec<Value>) -> Result<OwnerHistory, String> {
         let mut pages = pages.into_iter();
-        scan("live", |_| {
+        scan(ThreadId::new(), None, "live", |_| {
             std::future::ready(
                 pages
                     .next()
@@ -146,16 +155,16 @@ mod tests {
         let held = trace(vec![private.clone(), page("live", "Revise the Page", None)])
             .await
             .unwrap();
-        assert!(held.no_external_review);
-        assert!(held.no_writes);
+        assert!(held.limits.no_external_review);
+        assert!(held.limits.no_writes);
         let granted = trace(vec![
             private,
             page("live", "Use Socrates to review this Page", None),
         ])
         .await
         .unwrap();
-        assert!(!granted.no_external_review);
-        assert!(granted.no_writes);
+        assert!(!granted.limits.no_external_review);
+        assert!(granted.limits.no_writes);
     }
 
     #[tokio::test]
