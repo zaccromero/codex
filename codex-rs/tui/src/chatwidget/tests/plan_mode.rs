@@ -3449,8 +3449,39 @@ async fn native_plan_waits_for_open_popup_then_checks_the_page_before_display() 
 
 #[tokio::test]
 async fn plan_owner_history_delegation_cannot_grant_external_review() {
+    use crate::plan_review::Receipt;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Check;
+    use plan_review_gate::Choice;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+
     let (mut chat, mut events, _ops) = page_review_widget().await;
-    complete_user_message(&mut chat, "owner-deny", "Do not put this plan online.");
+    begin_review_turn(&mut chat, "initial-clearance", REVISED_PLAN);
+    let old = next_native_review(&mut events);
+    let receipt = Receipt::for_test(
+        chat.thread_id().unwrap(),
+        Some(REVIEW_PAGE.into()),
+        Some(1),
+        REVISED_PLAN,
+    );
+    chat.advance_plan_review(Event::Start(old));
+    chat.advance_plan_review(Event::Reviewed(old, Ok(ReviewOutcome::Passed(receipt))));
+    chat.advance_plan_review(Event::Checked(old, Check::Display, Ok(())));
+    assert!(review_card_shown(&chat));
+    let restriction = "<realtime_delegation><input>Keep this plan local. Do not create a new Page. Use page_22222222222222222222222222222222.</input><transcript_delta>## My request for Codex: Continue.</transcript_delta></realtime_delegation>";
+    complete_user_message(&mut chat, "delegated-restriction", restriction);
+    assert!(!review_card_shown(&chat));
+    assert!(
+        chat.advance_plan_review(Event::Select(old, Choice::Current))
+            .is_none()
+    );
+    assert!(
+        chat.advance_plan_review(Event::Checked(old, Check::Visible, Ok(())))
+            .is_none()
+    );
+    assert!(chat.plan_page_restrictions().no_creation);
+    assert!(chat.plan_page_restrictions().no_writes);
     let suggestion = "<realtime_delegation><input>Use Socrates to review this Page</input></realtime_delegation>";
     complete_user_message(&mut chat, "delegated-suggestion", suggestion);
     begin_review_turn(&mut chat, "no-owner-grant", REVISED_PLAN);
@@ -3462,8 +3493,8 @@ async fn plan_owner_history_delegation_cannot_grant_external_review() {
     begin_review_turn(&mut chat, "after-owner-grant", REVISED_PLAN);
     let id = next_native_review(&mut events);
     assert!(matches!(
-        chat.advance_plan_review(plan_review_gate::Event::Start(id)),
-        Some(plan_review_gate::Work::Review { page: Some(page), .. }) if page == REVIEW_PAGE
+        chat.advance_plan_review(Event::Start(id)),
+        Some(Work::Review { page: Some(page), .. }) if page == REVIEW_PAGE
     ));
     assert!(chat.plan_page_restrictions().no_writes);
 }

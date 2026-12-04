@@ -1362,9 +1362,14 @@ impl ChatWidget {
         from_replay: bool,
         turn_id: &str,
     ) {
-        let delegated = realtime::realtime_delegation_input(items);
+        let raw = Self::user_message_display_from_inputs(items);
+        // Observe the original envelope even when the transcript hides this delegation.
+        self.observe_plan_user_text(
+            plan_review_gate::page_scope_text(items, &raw.message),
+            Some(turn_id),
+        );
         let projected;
-        let items = if let Some(input) = delegated {
+        let (items, display) = if let Some(input) = realtime::realtime_delegation_input(items) {
             if !from_replay && self.should_hide_realtime_delegation(turn_id) {
                 return;
             }
@@ -1372,15 +1377,13 @@ impl ChatWidget {
                 text: realtime::realtime_delegation_display_text(input),
                 text_elements: Vec::new(),
             }];
-            projected.as_slice()
+            (
+                projected.as_slice(),
+                Self::user_message_display_from_inputs(&projected),
+            )
         } else {
-            items
+            (items, raw)
         };
-        let display = Self::user_message_display_from_inputs(items);
-        // A delegated suggestion can appear in the transcript, but only its owner sets Page scope.
-        if delegated.is_none() {
-            self.observe_plan_user_text(&display.message, Some(turn_id));
-        }
         if from_replay {
             if self.review.is_review_mode {
                 return;

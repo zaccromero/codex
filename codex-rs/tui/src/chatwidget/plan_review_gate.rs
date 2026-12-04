@@ -30,6 +30,18 @@ struct RevisionPacket {
     rejected_digests: Vec<String>,
 }
 
+/// Transcript display may strip prompt context. Preserve a native delegation's
+/// envelope so its displayed suggestion never acquires direct owner authority.
+pub(super) fn page_scope_text<'a>(items: &'a [UserInput], displayed: &'a str) -> &'a str {
+    if let [UserInput::Text { text, .. }] = items
+        && super::realtime::realtime_delegation_text(text).is_some()
+    {
+        text
+    } else {
+        displayed
+    }
+}
+
 fn words(text: &str) -> String {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -942,6 +954,12 @@ impl PlanPageRestrictions {
         prohibits_creation
     }
 
+    fn add_restrictions(&mut self, other: Self) {
+        self.no_external_review |= other.no_external_review;
+        self.no_writes |= other.no_writes;
+        self.no_creation |= other.no_creation;
+    }
+
     pub(crate) fn carry_in_handoff(self, prompt: &mut String) {
         // Keep scope in the new thread's own history so normal replay restores it.
         // Each sentence can only restrict one operation.
@@ -1005,10 +1023,10 @@ impl ChatWidget {
     }
 
     pub(crate) fn inherit_plan_page_restrictions(&mut self, limits: PlanPageRestrictions) {
-        let inherited = &mut self.plan_review_gate.history.limits;
-        inherited.no_external_review |= limits.no_external_review;
-        inherited.no_writes |= limits.no_writes;
-        inherited.no_creation |= limits.no_creation;
+        self.plan_review_gate
+            .history
+            .limits
+            .add_restrictions(limits);
     }
 
     pub(crate) fn invalidate_plan_review(&mut self) {
@@ -1070,16 +1088,22 @@ impl OwnerHistory {
         }
     }
 
+    /// Returns whether this item supplied direct owner history.
     fn observe_user(
         &mut self,
         text: &str,
         turn: Option<&str>,
         thread: Option<ThreadId>,
         parent: Option<ThreadId>,
-    ) {
-        // Submission and prompt-revert may observe the raw envelope before transcript rendering.
-        if super::realtime::realtime_delegation_text(text).is_some() {
-            return;
+    ) -> bool {
+        if let Some(input) = super::realtime::realtime_delegation_text(text) {
+            let input = super::realtime::realtime_delegation_display_text(input);
+            // A relayed request can withdraw access. Only a direct owner message
+            // can restore it, change the designated Page, or establish ownership.
+            let mut restrictions = PlanPageRestrictions::default();
+            restrictions.observe_owner_scope(&input, &words(&input));
+            self.limits.add_restrictions(restrictions);
+            return false;
         }
         // Native correction text includes untrusted reviewer descriptions. Only owner input may
         // designate a replacement target. This marker is preserved through history replay.
@@ -1093,11 +1117,11 @@ impl OwnerHistory {
             {
                 self.creation_key = Some(key.to_owned());
             }
-            return;
+            return false;
         }
         if text.starts_with(CORRECTION_PREFIX) {
             self.restore_revision_packet(text, thread, parent);
-            return;
+            return false;
         }
         let normalized = words(text);
         let prohibits_creation = self.limits.observe_owner_scope(text, &normalized);
@@ -1147,6 +1171,7 @@ impl OwnerHistory {
             }
             _ => {}
         }
+        true
     }
 
     fn restore_revision_packet(

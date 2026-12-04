@@ -390,8 +390,9 @@ impl ChatWidget {
                     continue;
                 }
                 if let ThreadItemPayload::UserMessage { content, .. } = item {
+                    let display = Self::user_message_display_from_inputs(content);
                     self.observe_plan_user_text(
-                        &Self::user_message_display_from_inputs(content).message,
+                        plan_review_gate::page_scope_text(content, &display.message),
                         Some(&turn.id),
                     );
                 }

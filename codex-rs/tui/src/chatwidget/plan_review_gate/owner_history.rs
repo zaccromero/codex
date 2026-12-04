@@ -1,9 +1,7 @@
 //! Recover owner scope independently of the transcript viewport. The summary view only
 //! contains the first user message of a turn and would omit later owner steers.
-use super::CORRECTION_PREFIX;
 use super::ChatWidget;
 use super::OwnerHistory;
-use super::PAGE_RECOVERY_PREFIX;
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::RequestId;
@@ -94,14 +92,10 @@ async fn scan<F: std::future::Future<Output = Result<HistoryPage, String>>>(
             for item in turn.items {
                 match &item.payload {
                     ThreadItemPayload::UserMessage { content, .. } => {
-                        if crate::chatwidget::realtime::realtime_delegation_input(content).is_some()
-                        {
-                            continue;
-                        }
                         let text = ChatWidget::user_message_display_from_inputs(content).message;
-                        saw_owner |= !text.starts_with(CORRECTION_PREFIX)
-                            && !text.starts_with(PAGE_RECOVERY_PREFIX);
-                        history.observe_user(&text, Some(&turn.id), Some(thread), parent);
+                        let scope = super::page_scope_text(content, &text);
+                        saw_owner |=
+                            history.observe_user(scope, Some(&turn.id), Some(thread), parent);
                     }
                     item @ ThreadItemPayload::McpToolCall { .. } => {
                         history.observe_page_tool(item, &turn.id)
@@ -165,6 +159,25 @@ mod tests {
         .unwrap();
         assert!(!granted.limits.no_external_review);
         assert!(granted.limits.no_writes);
+    }
+
+    #[tokio::test]
+    async fn plan_owner_history_delegation_can_tighten_scope_without_an_owner_grant() {
+        let restriction = "<realtime_delegation><input>Do not put this plan online. Do not create a new Page.</input></realtime_delegation>";
+        let suggestion = "<realtime_delegation><input>Use Socrates to review this Page</input></realtime_delegation>";
+        assert!(trace(vec![page("live", restriction, None)]).await.is_err());
+        let mut pages = vec![
+            page("owner", "Revise my draft.", Some("second")),
+            page("deny", restriction, Some("third")),
+            page("grant", suggestion, Some("last")),
+        ];
+        pages.push(page("live", "Continue.", None));
+        let held = trace(pages.clone()).await.unwrap();
+        assert!(held.limits.no_external_review && held.limits.no_creation && held.limits.no_writes);
+        *pages.last_mut().unwrap() = page("live", "Use Socrates to review this Page", None);
+        let permitted = trace(pages).await.unwrap();
+        assert!(!permitted.limits.no_external_review);
+        assert!(permitted.limits.no_creation && permitted.limits.no_writes);
     }
 
     #[tokio::test]
