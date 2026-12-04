@@ -2263,7 +2263,10 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
 async fn native_plan_card_retains_page_permissions_after_acceptance() {
     use crate::plan_review::Receipt;
     use crate::plan_review::ReviewOutcome;
-    use plan_review_gate::{Check, Choice, Event, Work};
+    use plan_review_gate::Check;
+    use plan_review_gate::Choice;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
 
     for permission in ["Review this Page read-only.", "Do not create a new Page."] {
         let (mut chat, mut events, mut ops) = page_review_widget().await;
@@ -2319,8 +2322,12 @@ async fn native_plan_card_retries_page_recovery_once_per_new_owner_designation()
 
 #[tokio::test]
 async fn native_plan_card_current_display_pass_clears_the_completed_revision_cycle() {
-    use crate::plan_review::{Finding, Receipt, ReviewOutcome};
-    use plan_review_gate::{Check, Event, Work};
+    use crate::plan_review::Finding;
+    use crate::plan_review::Receipt;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Check;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
 
     let (mut chat, mut events, mut ops) = page_review_widget().await;
     for n in 0..5 {
@@ -3067,8 +3074,12 @@ async fn native_plan_card_fork_of_fork_waits_for_adverse_packet_ancestry_before_
 
 #[tokio::test]
 async fn native_plan_metadata_change_rechecks_without_reusing_the_old_click() {
-    use crate::plan_review::{Receipt, ReviewOutcome};
-    use plan_review_gate::{Check, Choice, Event, Work};
+    use crate::plan_review::Receipt;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::Check;
+    use plan_review_gate::Choice;
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
     let (mut chat, mut events, mut ops) = page_review_widget().await;
     let thread = chat.thread_id().unwrap();
     let receipt =
