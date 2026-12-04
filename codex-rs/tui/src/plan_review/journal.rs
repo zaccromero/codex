@@ -488,8 +488,8 @@ mod tests {
             // An update invalidated sequence 1 before its final readback.
         }
         let active = load_review_history(home.path(), thread, p).unwrap();
-        assert_eq!(active.open, [a.clone()]);
-        assert_eq!(active.rejected, [old.clone()]);
+        assert_eq!(active.open.as_slice(), std::slice::from_ref(&a));
+        assert_eq!(active.rejected.as_slice(), std::slice::from_ref(&old));
         assert!(active.cycle.is_some());
         {
             let mut j = Journal::lock(home.path(), thread, p).unwrap();
@@ -656,7 +656,7 @@ mod tests {
         assert!(!current.discard_closed_packet(Some(other_home), &mut vec![old.clone()]));
         let mut mixed = vec![old.clone(), fresh.clone()];
         assert!(!current.discard_closed_packet(None, &mut mixed));
-        assert_eq!(mixed, [fresh.clone()]);
+        assert_eq!(mixed.as_slice(), std::slice::from_ref(&fresh));
         assert!(current.discard_closed_packet(None, &mut vec![old.clone()]));
         journal
             .begin(home.path(), 4, &sha256(b"checked again"), &[])

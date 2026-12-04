@@ -274,7 +274,7 @@ async fn fresh_page_review_uses_only_current_text_and_closes_the_cycle_after_rea
     assert!(matches!(stale, Ok(ReviewOutcome::MetadataAdvanced)));
     assert_eq!(reads.get(), 2);
     let history = load_review_history(home.path(), thread, page).unwrap();
-    assert_eq!(history.open, [finding.clone()]);
+    assert_eq!(history.open.as_slice(), std::slice::from_ref(&finding));
     assert_eq!(history.rejected, [sha256(first.as_bytes())]);
 
     let calls = Cell::new(0);
