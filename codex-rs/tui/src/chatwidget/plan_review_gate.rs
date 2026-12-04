@@ -87,9 +87,27 @@ fn restricts_external_clause(clause: &str) -> bool {
             regex_lite::Regex::new(&format!("{direction}|{classification}|{privacy}")).ok()
         },
     );
-    if HANDLING
-        .as_ref()
-        .is_none_or(|pattern| pattern.is_match(clause))
+    // A user can confine this review to a place without using a negated verb.
+    // Follow the subject and destination, including a boundary on all data leaving the device.
+    static BOUNDARY: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
+        || {
+            let material = r"(?:(?:this|that|the|my|our) (?:plan|page|draft|document|proposal|conversation|content)|this|that|it|everything)";
+            let local = r"(?:locally|offline|here|(?:on|within|inside) (?:this|my|our|the) (?:machine|device|computer|laptop|macbook|mac|network)|in (?:this|our|the) (?:chat|conversation|session))";
+            let outside = r"(?:off|away from|out of) (?:the |any )?(?:internet|web|cloud|network|external services|remote services)";
+            let limit = r"(?:only |solely |exclusively |just )?";
+            let verb = r"(?:keep|leave|review|assess|process|handle|work on|discuss|analy[sz]e)";
+            let direction = format!(r"\b{limit}{verb} {material} {limit}(?:{local}|{outside})\b");
+            let state = format!(
+                r"\b{material} (?:is |must |should |will )?(?:stay|stays|remain|remains|be kept|be reviewed|be handled|be processed) {limit}(?:{local}|{outside})\b"
+            );
+            let transfer = r"\b(?:nothing|no (?:data|information|content|material|drafts?)) (?:may |can |should |will |must )?(?:ever )?(?:leaves?|goes? (?:out of|outside)|gets? (?:sent|shared) outside) (?:this|my|our|the) (?:machine|device|computer|laptop|mac|chat|session|network)\b";
+            regex_lite::Regex::new(&format!("{direction}|{state}|{transfer}")).ok()
+        },
+    );
+    if BOUNDARY.as_ref().is_none_or(|p| p.is_match(clause))
+        || HANDLING
+            .as_ref()
+            .is_none_or(|pattern| pattern.is_match(clause))
         || matches!(
             clause,
             "offline" | "private" | "confidential" | "between us" | "do not distribute"
@@ -109,11 +127,18 @@ fn restricts_external_clause(clause: &str) -> bool {
         return true;
     }
 
+    // Restrictions on a product's resources do not change the owner’s existing grant
+    // to review its design. A request about this material, a reviewer or the planner
+    // itself still takes priority, even inside a larger product brief.
+    if product_access_requirement(clause) {
+        return false;
+    }
     let tokens: Vec<_> = clause.split_whitespace().collect();
     for (index, word) in tokens.iter().copied().enumerate() {
         let denies = matches!(
             word,
-            "no" | "not"
+            "no" | "zero"
+                | "not"
                 | "never"
                 | "without"
                 | "avoid"
@@ -203,6 +228,39 @@ fn restricts_external_clause(clause: &str) -> bool {
         }
     }
     false
+}
+
+fn product_access_requirement(clause: &str) -> bool {
+    static PLANNING_SUBJECT: std::sync::LazyLock<Option<regex_lite::Regex>> =
+        std::sync::LazyLock::new(|| {
+            regex_lite::Regex::new(r"\b(?:you|your|my agent|the agent|our agent|socrates|claude|cursor|grok|reviewers?|(?:my|our|that|this|the) (?:saved |revised |current )?(?:plan|page|draft|proposal|document|conversation|chat|review|task|request|session|machine|laptop|device)|(?:send|share|upload|publish|review|post|keep|see|seeing|view|viewing|receive|receiving) (?:this|it)|external review|the internet|nothing leaves)\b").ok()
+        });
+    static PRODUCT_SCOPE: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
+        || {
+            let resource = r"(?:public|external|remote|network|internet|cloud|web|online)";
+            let operation = r"(?:access|users?|traffic|requests?|calls?|connections?|clients?|endpoints?|sharing|uploads?)";
+            // A design/implementation instruction, a concrete target, or a named execution
+            // path identifies which system owns the restriction.
+            let design = format!(
+                r"^(?:please )?plan how to (?:disable|prevent|restrict|block|deny|enable) {resource} {operation}(?: (?:to|from|for|in|on|at) .+)?$"
+            );
+            let product = r"(?:staging|production|prod|the hot path|the critical path|(?:(?:the|our|a|an) )?(?:(?:staging|production|web|database|api|backend|frontend) )?(?:bucket|api|service|client|server|app|application|cluster|database|container|system|endpoint|worker|browser|feature))";
+            let target = format!(
+                r"\b{resource} {operation} (?:to|from|for|in|on|at|when|during) {product}\b"
+            );
+            let actors = format!(
+                r"\b(?:prevent|block|deny|exclude|disallow) (?:public|external|remote) (?:users|clients|accounts|requests) from (?:accessing|connecting to|modifying|reading|viewing|writing to) {product}\b"
+            );
+            let subject = format!(
+                r"\b(?:app|product|client|system|editor|service|bucket|server|feature|workflow|implementation) (?:must|should|will|shall|can|cannot|needs to)\b.*\b{resource}\b"
+            );
+            regex_lite::Regex::new(&format!("{design}|{target}|{actors}|{subject}")).ok()
+        },
+    );
+    PLANNING_SUBJECT
+        .as_ref()
+        .is_some_and(|p| !p.is_match(clause))
+        && PRODUCT_SCOPE.as_ref().is_some_and(|p| p.is_match(clause))
 }
 
 /// Recognize a product specification such as “an editor that must work without network access”.
@@ -341,33 +399,30 @@ fn external_review_action(words: &[&str]) -> bool {
 
 /// Restoring a revoked review requires an affirmative instruction about this review.
 fn permits_external_review(normalized: &str) -> bool {
-    let (action, scope) = normalized
-        .split_once(" without ")
-        .map_or((normalized, None), |(a, s)| (a, Some(s)));
-    let create_only = scope.is_none_or(|s| {
-        matches!(
-            s,
-            "creating a new page"
-                | "creating a page"
-                | "creating a new plan page"
-                | "creating a plan page"
-        )
+    // Only a directly affirmative instruction can release an earlier privacy hold.
+    // Quoted examples, questions, conditionals and discussions of a product’s own
+    // review workflow cannot become authorization after normalization.
+    static GRANT: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(|| {
+        let material =
+            r"(?:this|the|my|our) (?:saved |revised |current )?(?:page|plan|draft|proposal)";
+        let reviewer = r"(?:socrates|the (?:independent|external) reviewer)";
+        let directive = r"(?:please )?(?:you (?:may|can) )?";
+        let submit = format!(r"{directive}(?:send|submit|share) {material} (?:to|with) {reviewer}");
+        let review = format!(
+            r"{directive}(?:use {reviewer} to |have {reviewer} |let {reviewer} )(?:review|recheck|assess) {material}"
+        );
+        let consent = format!(
+            r"i (?:authorize|approve|permit|consent to) (?:external review of {material}|(?:sending|submitting) {material} to {reviewer}|{reviewer} (?:reviewing|rechecking) {material})"
+        );
+        regex_lite::Regex::new(&format!(r"^(?:{submit}|{review}|{consent}|you (?:may|can) use external review)(?: now| again)?(?: without creating a (?:new )?(?:plan )?page)?$")).ok()
     });
-    create_only
-        && matches!(
-            action,
-            "you may send the plan to socrates"
-                | "you may use external review"
-                | "use socrates to review this page"
-                | "use socrates to review this plan"
-                | "i authorize external review of this plan"
-        )
+    GRANT.as_ref().is_some_and(|p| p.is_match(normalized))
 }
 
 fn requests_new_page(text: &str) -> bool {
     static CREATE: std::sync::LazyLock<Option<regex_lite::Regex>> = std::sync::LazyLock::new(
         || {
-            regex_lite::Regex::new(r"\b(?:create|make|start) (?:me )?(?:(?:a|the) )?(?:new )?(?:private )?(?:plan )?page\b").ok()
+            regex_lite::Regex::new(r"\b(?:(?:create|start) (?:me )?(?:(?:a|the) )?|make (?:me )?(?:a |another |the new ))(?:new )?(?:private )?(?:plan )?page\b").ok()
         },
     );
     let Some(pattern) = CREATE.as_ref() else {
@@ -515,14 +570,17 @@ fn valid_page(id: &str) -> bool {
 }
 
 fn has_title_reference(text: &str) -> bool {
-    let lower = words(text);
-    let page_word = lower.split_whitespace().any(|w| w == "page");
-    page_word
-        && (text.contains(['“', '‘', '"'])
-            || text.matches('\'').count() >= 2
-            || ["page titled", "page called", "page named"]
-                .iter()
-                .any(|p| lower.contains(p)))
+    // Require a title delimiter adjacent to “Page”. Apostrophes in ordinary prose
+    // and quotations about a section inside a Page are unrelated to its identity.
+    // The second alternative also catches a real but ambiguous pair of quoted titles.
+    static DESIGNATOR: std::sync::LazyLock<Option<regex_lite::Regex>> =
+        std::sync::LazyLock::new(|| {
+            regex_lite::Regex::new(
+                r#"(?i)\bpage\s+(?:titled\b|called\b|named\b|["“‘'])|["”’']\s+(?:plan\s+)?page\b"#,
+            )
+            .ok()
+        });
+    DESIGNATOR.as_ref().is_none_or(|p| p.is_match(text))
 }
 
 impl Target {
@@ -609,6 +667,7 @@ pub(crate) enum Event {
     Poll(Uuid),
     Select(Uuid, Choice),
     Checked(Uuid, Check, Result<(), String>),
+    MetadataAdvanced(Uuid, Check),
 }
 
 impl Event {
@@ -619,7 +678,8 @@ impl Event {
             | Self::Reviewed(id, _)
             | Self::Poll(id)
             | Self::Select(id, _)
-            | Self::Checked(id, _, _) => *id,
+            | Self::Checked(id, _, _)
+            | Self::MetadataAdvanced(id, _) => *id,
         }
     }
 }
@@ -777,7 +837,9 @@ impl ChatWidget {
         let restriction = external_restriction(text);
         if restriction != ExternalRestriction::None {
             self.plan_review_gate.restrict_external_review = true;
-        } else if permits_external_review(&normalized) {
+        } else if !text.contains(['?', '"', '\'', '“', '”', '‘', '’', '\n', ';'])
+            && permits_external_review(&normalized)
+        {
             self.plan_review_gate.restrict_external_review = false;
         }
         let prohibits_creation = [
@@ -829,22 +891,48 @@ impl ChatWidget {
         {
             self.plan_review_gate.restrict_writes = false;
         }
+        let requested_target =
+            has_title_reference(text) || (requests_new_page(text) && !prohibits_creation);
+        // Recovery belongs to one owner-designated target. Repeating a proposal or a
+        // host-generated recovery message does not replenish its one automatic attempt.
+        let retry = normalized.strip_prefix("please ").unwrap_or(&normalized);
+        if matches!(
+            retry,
+            "retry page recovery"
+                | "retry plan page recovery"
+                | "try to find the plan page again"
+                | "retry finding the designated page"
+        ) {
+            self.plan_review_gate.page_recovery_attempted = false;
+        }
         match Target::from_text(text) {
             Some(Target::NeedsPage)
-                if matches!(
-                    self.plan_review_gate.target,
-                    Target::Standalone | Target::NeedsPage
-                ) || ((new_turn
-                    || self.plan_review_gate.title_request.as_deref() != Some(text))
-                    && (has_title_reference(text)
-                        || (requests_new_page(text) && !prohibits_creation))) =>
+                if matches!(self.plan_review_gate.target, Target::Standalone)
+                    || (self.plan_review_gate.target == Target::NeedsPage
+                        && self.plan_review_gate.title_request.is_none())
+                    || (requested_target
+                        && (new_turn
+                            || self.plan_review_gate.title_request.as_deref() != Some(text))) =>
             {
+                let previous = self.plan_review_gate.title_request.as_deref();
+                if requested_target
+                    && (previous.is_none()
+                        || previous.and_then(requested_title) != requested_title(text)
+                        || previous.and_then(Target::from_ids) != Target::from_ids(text)
+                        || generic_page_creation(text) && new_turn)
+                {
+                    self.plan_review_gate.page_recovery_attempted = false;
+                }
                 self.plan_review_gate.creation_key = None;
                 self.plan_review_gate.explicit = false;
                 self.plan_review_gate.title_request = Some(text.to_owned());
                 self.set_review_target(Target::NeedsPage);
             }
             Some(target @ (Target::Named(_) | Target::Ambiguous)) => {
+                if matches!(target, Target::Named(_)) && self.plan_review_gate.target != target {
+                    self.plan_review_gate.page_recovery_attempted = false;
+                    self.plan_review_gate.creation_key = None;
+                }
                 self.set_review_target(target);
                 self.plan_review_gate.explicit = true;
                 self.plan_review_gate.title_request = None;
@@ -1011,7 +1099,7 @@ impl ChatWidget {
 
     pub(super) fn start_plan_review(&mut self) {
         if self.plan_review_gate.restrict_external_review {
-            self.hold_plan("this request restricts external Page access and Socrates review");
+            self.hold_plan("this request restricts external Page access and Socrates review. To resume review, say “Use Socrates to review this Page”");
             return;
         }
         let (Some(thread), Some(turn), Some(text)) = (
@@ -1209,8 +1297,14 @@ impl ChatWidget {
                 tx.send(AppEvent::PlanReview(Event::Reviewed(id, result)));
             }),
             Work::Check { id, kind, receipt } => tokio::spawn(async move {
-                let result = plan_review::revalidate(handle, &receipt).await;
-                tx.send(AppEvent::PlanReview(Event::Checked(id, kind, result)));
+                let event = match plan_review::revalidate(handle, &receipt).await {
+                    Ok(plan_review::PageFreshness::Current) => Event::Checked(id, kind, Ok(())),
+                    Ok(plan_review::PageFreshness::MetadataAdvanced) => {
+                        Event::MetadataAdvanced(id, kind)
+                    }
+                    Err(error) => Event::Checked(id, kind, Err(error)),
+                };
+                tx.send(AppEvent::PlanReview(event));
             }),
             Work::ImplementFresh(plan) => return Some(plan),
         };
@@ -1338,6 +1432,22 @@ impl ChatWidget {
                 };
                 return self.check_plan_receipt(id, Check::Accept(choice), receipt);
             }
+            Event::MetadataAdvanced(_, kind) => {
+                if !matches!(&c.stage, Stage::Checking(_, expected) if *expected == kind) {
+                    return None;
+                }
+                // A dismissed picker must stay dismissed. A stale selection is discarded:
+                // its original click can never implement a different Page revision.
+                if kind == Check::Visible
+                    && c.pending_choice.is_none()
+                    && self.bottom_pane.active_view_id() != Some(VIEW_ID)
+                {
+                    self.invalidate_plan_review();
+                    return None;
+                }
+                self.hold_plan("The saved Page changed. Socrates is rechecking the same plan text");
+                self.start_plan_review();
+            }
             Event::Checked(id, kind, result) => {
                 let Stage::Checking(receipt, expected) = &c.stage else {
                     return None;
@@ -1371,6 +1481,11 @@ impl ChatWidget {
                         let receipt = receipt.clone();
                         self.plan_review_gate.candidate.as_mut()?.stage = Stage::Visible(receipt);
                         if kind == Check::Display {
+                            // This exact Page passed its final host read. A later cycle has its
+                            // own retry budget; only the journal can contribute new obligations.
+                            self.plan_review_gate.rejected.clear();
+                            self.plan_review_gate.prior.clear();
+                            self.plan_review_gate.revisions = 0;
                             self.add_info_message(cleared, None);
                             self.open_plan_implementation_prompt(Some(id));
                         }
@@ -1379,7 +1494,14 @@ impl ChatWidget {
                     Check::Accept(choice) => {
                         let text = receipt.reviewed_text(&c.text)?.to_owned();
                         self.invalidate_plan_review();
-                        self.plan_review_gate = Gate::default();
+                        let gate = &mut self.plan_review_gate;
+                        *gate = Gate {
+                            restrict_external_review: gate.restrict_external_review,
+                            restrict_writes: gate.restrict_writes,
+                            restrict_creation: gate.restrict_creation,
+                            by_page: std::mem::take(&mut gate.by_page),
+                            ..Gate::default()
+                        };
                         if choice == Choice::Fresh {
                             return Some(Work::ImplementFresh(text));
                         }

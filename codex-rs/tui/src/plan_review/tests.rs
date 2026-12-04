@@ -184,3 +184,147 @@ async fn fork_ancestry_reads_only_verified_links_and_rejects_unrelated_or_corrup
     assert!(too_deep.is_err());
     assert_eq!(links, 8);
 }
+
+#[tokio::test]
+async fn fresh_page_review_uses_only_current_text_and_closes_the_cycle_after_readback() {
+    use std::cell::Cell;
+    use std::future::ready;
+
+    let home = tempfile::tempdir().unwrap();
+    let thread = ThreadId::new();
+    let page = "fixture-page";
+    let first = "Fixture revision one.";
+    let interrupted = "Fixture revision withdrawn before completion.";
+    let current = "Fixture revision with the acceptance check.";
+    let finding = Finding {
+        id: "coverage".into(),
+        severity: "P1".into(),
+        description: "Define the acceptance check.".into(),
+    };
+
+    let rejected = review_with(
+        home.path().into(),
+        thread,
+        Some(page.into()),
+        first.into(),
+        vec![],
+        |_| ready(Ok((1, first.into()))),
+        |_, _, _| ready(Ok(vec![finding.clone()])),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(rejected, ReviewOutcome::Rejected(items) if items.as_slice() == std::slice::from_ref(&finding))
+    );
+
+    let failed = review_with(
+        home.path().into(),
+        thread,
+        Some(page.into()),
+        interrupted.into(),
+        vec![],
+        |_| ready(Ok((2, interrupted.into()))),
+        |_, text, prior| {
+            assert_eq!(text, interrupted);
+            assert_eq!(prior, std::slice::from_ref(&finding));
+            ready(Err("Inert reviewer interrupted.".into()))
+        },
+    )
+    .await;
+    assert!(failed.is_err());
+
+    let mismatched_calls = Cell::new(0);
+    let mismatched = review_with(
+        home.path().into(),
+        thread,
+        Some(page.into()),
+        interrupted.into(),
+        vec![],
+        |_| ready(Ok((3, current.into()))),
+        |_, _, _| {
+            mismatched_calls.set(mismatched_calls.get() + 1);
+            ready(Ok(vec![]))
+        },
+    )
+    .await;
+    assert!(mismatched.is_err());
+    assert_eq!(mismatched_calls.get(), 0);
+
+    let reads = Cell::new(0);
+    let stale = review_with(
+        home.path().into(),
+        thread,
+        Some(page.into()),
+        current.into(),
+        vec![],
+        |id| {
+            assert_eq!(id, page);
+            let count = reads.get() + 1;
+            reads.set(count);
+            ready(Ok((if count == 1 { 3 } else { 4 }, current.into())))
+        },
+        |binding, text, prior| {
+            assert_eq!(binding.sequence(), Some(3));
+            assert_eq!(text, current);
+            assert_eq!(prior, std::slice::from_ref(&finding));
+            ready(Ok(vec![]))
+        },
+    )
+    .await;
+    assert!(stale.is_err());
+    assert_eq!(reads.get(), 2);
+    assert_eq!(
+        load_rejections(home.path(), thread, page).unwrap(),
+        (vec![finding.clone()], vec![sha256(first.as_bytes())])
+    );
+
+    let calls = Cell::new(0);
+    let passed = review_with(
+        home.path().into(),
+        thread,
+        Some(page.into()),
+        current.into(),
+        vec![],
+        |_| ready(Ok((4, current.into()))),
+        |binding, text, prior| {
+            calls.set(calls.get() + 1);
+            assert_eq!(binding.sequence(), Some(4));
+            assert_eq!(text, current);
+            assert_eq!(prior, std::slice::from_ref(&finding));
+            ready(Ok(vec![]))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    let ReviewOutcome::Passed(receipt) = passed else {
+        panic!("expected a checked pass");
+    };
+    assert!(receipt.matches_proposal(current));
+    assert!(journal::Journal::for_receipt(&receipt, receipt.journal.as_ref().unwrap()).is_ok());
+    assert_eq!(
+        load_rejections(home.path(), thread, page).unwrap(),
+        (vec![], vec![])
+    );
+}
+
+#[test]
+fn page_freshness_distinguishes_metadata_updates_from_edited_or_older_revisions() {
+    let receipt = Receipt::for_test(ThreadId::new(), Some("p".into()), Some(7), "saved");
+    assert_eq!(
+        compare_page_revision(&receipt, 7, "saved"),
+        Ok(PageFreshness::Current)
+    );
+    assert_eq!(
+        compare_page_revision(&receipt, 8, "saved"),
+        Ok(PageFreshness::MetadataAdvanced)
+    );
+    for (sequence, text) in [(6, "saved"), (7, "changed"), (8, "changed")] {
+        assert!(
+            compare_page_revision(&receipt, sequence, text).is_err(),
+            "{sequence}: {text}"
+        );
+    }
+    assert!(ensure_same_page_revision(&receipt, 7, "saved").is_ok());
+    assert!(ensure_same_page_revision(&receipt, 8, "saved").is_err());
+}

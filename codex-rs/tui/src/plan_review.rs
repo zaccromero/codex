@@ -247,6 +247,34 @@ pub(crate) async fn review(
     proposal: String,
     prior: Vec<Finding>,
 ) -> Result<ReviewOutcome, String> {
+    review_with(
+        home,
+        thread_id,
+        page_id,
+        proposal,
+        prior,
+        move |id| {
+            let handle = handle.clone();
+            async move { read_page(&handle, thread_id, &id).await }
+        },
+        |receipt, text, prior| async move { reviewer::grill(&receipt, &text, &prior).await },
+    )
+    .await
+}
+
+async fn review_with<Read, Grill>(
+    home: PathBuf,
+    thread_id: ThreadId,
+    page_id: Option<String>,
+    proposal: String,
+    prior: Vec<Finding>,
+    read: impl Fn(String) -> Read,
+    grill: impl FnOnce(Receipt, String, Vec<Finding>) -> Grill,
+) -> Result<ReviewOutcome, String>
+where
+    Read: std::future::Future<Output = Result<(u64, String), String>>,
+    Grill: std::future::Future<Output = Result<Vec<Finding>, String>>,
+{
     if proposal.trim().is_empty()
         || proposal.len() > MAX_PLAN_BYTES + usize::from(page_id.is_some())
     {
@@ -260,7 +288,7 @@ pub(crate) async fn review(
         None
     };
     let (sequence, canonical) = if let Some(id) = &page_id {
-        let (sequence, stored) = read_page(&handle, thread_id, id).await?;
+        let (sequence, stored) = read(id.clone()).await?;
         if stored != proposal && proposal.strip_suffix('\n') != Some(stored.as_str()) {
             return Err(
                 "The proposed text differs from the saved Page. Recheck the exact saved revision."
@@ -279,7 +307,7 @@ pub(crate) async fn review(
         journal: None,
     };
     let Some(journal) = journal.as_mut() else {
-        let blockers = reviewer::grill(&revision, &canonical, &prior).await?;
+        let blockers = grill(revision.clone(), canonical, prior).await?;
         return Ok(if blockers.is_empty() {
             ReviewOutcome::Passed(revision)
         } else {
@@ -287,17 +315,8 @@ pub(crate) async fn review(
         });
     };
     let sequence = sequence.ok_or("Missing saved Page sequence.")?;
-    if let Some((old_sequence, old_text)) = journal.interrupted()
-        && (old_sequence != sequence || old_text != canonical)
-    {
-        // The process can die between a provider reply and committing a verdict.
-        // Replay the one interrupted packet before evaluating its successor.
-        let mut old = revision.clone();
-        old.sequence = Some(old_sequence);
-        old.digest = sha256(old_text.as_bytes());
-        let recovered = reviewer::grill(&old, &old_text, &journal.prior()).await?;
-        journal.record(&old.digest, &recovered)?;
-    }
+    // An interrupted attempt still requires a new independent verdict. Only the
+    // current authorized Page text is sent; any durable findings accompany it.
     let mut obligations = prior;
     journal::merge_open(&mut obligations, &journal.prior());
     if journal.known_rejection(&revision.digest) {
@@ -308,10 +327,14 @@ pub(crate) async fn review(
         }
         return Ok(ReviewOutcome::Rejected(obligations));
     }
-    revision.journal = Some(journal.begin(&home, sequence, &canonical, &obligations)?);
-    let blockers = reviewer::grill(&revision, &canonical, &obligations).await?;
+    revision.journal = Some(journal.begin(&home, sequence, &revision.digest, &obligations)?);
+    let blockers = grill(revision.clone(), canonical, obligations).await?;
     journal.record(&revision.digest, &blockers)?;
-    if let Err(error) = revalidate_page(handle, &revision).await {
+    let id = revision.page_id().ok_or("Missing saved Page ID.")?;
+    let checked = read(id.to_owned())
+        .await
+        .and_then(|(sequence, text)| ensure_same_page_revision(&revision, sequence, &text));
+    if let Err(error) = checked {
         if !blockers.is_empty() {
             return Ok(ReviewOutcome::Rejected(journal.prior()));
         }
@@ -327,29 +350,51 @@ pub(crate) async fn review(
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PageFreshness {
+    Current,
+    MetadataAdvanced,
+}
+
+fn ensure_same_page_revision(receipt: &Receipt, sequence: u64, text: &str) -> Result<(), String> {
+    match compare_page_revision(receipt, sequence, text)? {
+        PageFreshness::Current => Ok(()),
+        PageFreshness::MetadataAdvanced => {
+            Err("The saved Page changed. Socrates must review the current revision.".into())
+        }
+    }
+}
+
 pub(crate) async fn revalidate(
     handle: AppServerRequestHandle,
     receipt: &Receipt,
-) -> Result<(), String> {
-    if receipt.page_id.is_some() && receipt.journal.is_none() {
-        return Err("The Page has no host-issued review generation.".into());
-    }
-    let _guard = receipt
+) -> Result<PageFreshness, String> {
+    let Some(page) = receipt.page_id() else {
+        return Ok(PageFreshness::Current);
+    };
+    let stamp = receipt
         .journal
         .as_ref()
-        .map(|stamp| journal::Journal::for_receipt(receipt, stamp))
-        .transpose()?;
-    revalidate_page(handle, receipt).await
+        .ok_or("The Page has no host-issued review generation.")?;
+    let _guard = journal::Journal::for_receipt(receipt, stamp)?;
+    let (sequence, text) = read_page(&handle, receipt.thread_id(), page).await?;
+    compare_page_revision(receipt, sequence, &text)
 }
 
-async fn revalidate_page(handle: AppServerRequestHandle, receipt: &Receipt) -> Result<(), String> {
-    if let Some(id) = &receipt.page_id {
-        let (sequence, text) = read_page(&handle, receipt.thread_id, id).await?;
-        if receipt.sequence() != Some(sequence) || receipt.digest != sha256(text.as_bytes()) {
-            return Err(
-                "The saved Page changed. Socrates must review the current revision.".into(),
-            );
+fn compare_page_revision(
+    receipt: &Receipt,
+    sequence: u64,
+    text: &str,
+) -> Result<PageFreshness, String> {
+    if let Some(reviewed) = receipt.sequence()
+        && receipt.digest == sha256(text.as_bytes())
+    {
+        if reviewed == sequence {
+            return Ok(PageFreshness::Current);
+        }
+        if reviewed < sequence {
+            return Ok(PageFreshness::MetadataAdvanced);
         }
     }
-    Ok(())
+    Err("The saved Page changed. Socrates must review the current revision.".into())
 }

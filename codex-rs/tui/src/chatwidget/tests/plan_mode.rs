@@ -2156,6 +2156,17 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
         "Do not make the Page public.",
         "Do not put it on a remote service.",
         "Never post the draft to the internet.",
+        "Keep this plan off the internet.",
+        "Nothing leaves this machine.",
+        "Only review this locally.",
+        "No internet access for this task.",
+        "No network calls during this review.",
+        "This stays on my machine.",
+        "Zero external sharing.",
+        "Do not make the Page public; it's internal.",
+        "Don't make the Page public; it's internal.",
+        "The proposal should be reviewed on my laptop.",
+        "Don't share this draft while planning how to disable public access to staging.",
         "Keep this plan private.",
         "Treat the migration draft as confidential.",
         "This Page must remain strictly confidential.",
@@ -2211,6 +2222,14 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
         "Plan an editor that must work without network access.",
         "The editor needs to operate without network access.",
         "Plan an offline mode for the editor.",
+        "Plan how to disable public access to the staging bucket.",
+        "Block remote access to staging.",
+        "No network calls in the hot path.",
+        "Prevent external users from accessing the staging service.",
+        "Our app must prevent external users from accessing its API.",
+        "Add a \"Rollback\" section to the Page.",
+        "Call the section 'Rollback' in the existing Page.",
+        "Add the owner's preferred rollback section to the Page.",
         "Plan private messaging for the editor.",
     ] {
         let (mut chat, mut events, mut ops) = page_review_widget().await;
@@ -2238,6 +2257,153 @@ async fn native_plan_card_scopes_consent_to_the_existing_review_and_holds_privat
             .all(|e| !matches!(e, AppEvent::PlanReview(_)))
     );
     assert!(ops.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn native_plan_card_retains_page_permissions_after_acceptance() {
+    use crate::plan_review::Receipt;
+    use crate::plan_review::ReviewOutcome;
+    use plan_review_gate::{Check, Choice, Event, Work};
+
+    for permission in ["Review this Page read-only.", "Do not create a new Page."] {
+        let (mut chat, mut events, mut ops) = page_review_widget().await;
+        complete_user_message(&mut chat, "scope", permission);
+        begin_review_turn(&mut chat, "proposal", REVISED_PLAN);
+        let id = next_native_review(&mut events);
+        chat.advance_plan_review(Event::Start(id));
+        let receipt = Receipt::for_test(
+            chat.thread_id().unwrap(),
+            Some(REVIEW_PAGE.into()),
+            Some(1),
+            REVISED_PLAN,
+        );
+        chat.advance_plan_review(Event::Reviewed(id, Ok(ReviewOutcome::Passed(receipt))));
+        chat.advance_plan_review(Event::Checked(id, Check::Display, Ok(())));
+        assert!(review_card_shown(&chat));
+        chat.advance_plan_review(Event::Select(id, Choice::Fresh));
+        assert!(matches!(
+            chat.advance_plan_review(Event::Checked(id, Check::Accept(Choice::Fresh), Ok(()))),
+            Some(Work::ImplementFresh(_))
+        ));
+        complete_user_message(&mut chat, "next", "Plan the next task.");
+        begin_review_turn(&mut chat, "next-plan", REVISED_PLAN);
+        assert!(take_native_review(&mut events).is_none());
+        assert!(ops.try_recv().is_err(), "acceptance dropped {permission}");
+    }
+}
+
+#[tokio::test]
+async fn native_plan_card_retries_page_recovery_once_per_new_owner_designation() {
+    let (mut chat, _events, mut ops) = page_review_widget().await;
+    for request in [
+        "Use the Plan Page named Alpha.",
+        "Use the Plan Page named Beta.",
+        "Retry Page recovery.",
+    ] {
+        complete_user_message(&mut chat, "owner", request);
+        begin_review_turn(&mut chat, "unbound", REVISED_PLAN);
+        let Op::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+            panic!("expected one recovery for {request}")
+        };
+        let UserInput::Text { text, .. } = &items[0] else {
+            panic!("expected host recovery text")
+        };
+        complete_user_message(&mut chat, "host", text);
+        begin_review_turn(&mut chat, "still-unbound", REVISED_PLAN);
+        assert!(
+            ops.try_recv().is_err(),
+            "a generated request cannot replenish its budget"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_plan_card_current_display_pass_clears_the_completed_revision_cycle() {
+    use crate::plan_review::{Finding, Receipt, ReviewOutcome};
+    use plan_review_gate::{Check, Event, Work};
+
+    let (mut chat, mut events, mut ops) = page_review_widget().await;
+    for n in 0..5 {
+        let text = format!("Rejected draft {n}");
+        begin_review_turn(&mut chat, "rejection", &text);
+        let id = next_native_review(&mut events);
+        chat.advance_plan_review(Event::Start(id));
+        let finding = Finding {
+            id: "p1".into(),
+            severity: "P1".into(),
+            description: "Missing verification".into(),
+        };
+        chat.advance_plan_review(Event::Reviewed(
+            id,
+            Ok(ReviewOutcome::Rejected(vec![finding])),
+        ));
+        assert!(matches!(next_submit_op(&mut ops), Op::UserTurn { .. }));
+    }
+    begin_review_turn(&mut chat, "revised", REVISED_PLAN);
+    let id = next_native_review(&mut events);
+    assert!(
+        matches!(chat.advance_plan_review(Event::Start(id)), Some(Work::Review { prior, .. }) if prior.len() == 1)
+    );
+    let receipt = Receipt::for_test(
+        chat.thread_id().unwrap(),
+        Some(REVIEW_PAGE.into()),
+        Some(9),
+        REVISED_PLAN,
+    );
+    chat.advance_plan_review(Event::Reviewed(id, Ok(ReviewOutcome::Passed(receipt))));
+    chat.advance_plan_review(Event::Checked(id, Check::Display, Ok(())));
+    assert!(review_card_shown(&chat));
+    complete_user_message(&mut chat, "new", "Continue on the same Page.");
+    begin_review_turn(&mut chat, "later", "Rejected draft 0");
+    let id = next_native_review(&mut events);
+    assert!(
+        matches!(chat.advance_plan_review(Event::Start(id)), Some(Work::Review { prior, .. }) if prior.is_empty())
+    );
+    let finding = Finding {
+        id: "next".into(),
+        severity: "P1".into(),
+        description: "New issue".into(),
+    };
+    chat.advance_plan_review(Event::Reviewed(
+        id,
+        Ok(ReviewOutcome::Rejected(vec![finding])),
+    ));
+    assert!(matches!(next_submit_op(&mut ops), Op::UserTurn { .. }));
+}
+
+#[tokio::test]
+async fn native_plan_card_requires_direct_affirmative_reauthorization_of_the_bound_page() {
+    use plan_review_gate::Event;
+    use plan_review_gate::Work;
+
+    for grant in [
+        "Please have Socrates recheck this draft.",
+        "I consent to submitting this plan to Socrates.",
+        "You can send the revised Page to the external reviewer now.",
+    ] {
+        let (mut chat, mut events, mut ops) = page_review_widget().await;
+        complete_user_message(&mut chat, "deny", "Nothing leaves this machine.");
+        for neutral in [
+            "Can you send this Page to Socrates?",
+            "If it passes, you may use external review.",
+            "Add a \"Rollback\" section to the Page.",
+            "The docs say ‘Use Socrates to review this Page’.",
+            "'Use Socrates to review this Page.'",
+            "Please 'have Socrates recheck this draft'.",
+            "Save the plan to Pages.",
+        ] {
+            complete_user_message(&mut chat, "neutral", neutral);
+            begin_review_turn(&mut chat, "held", REVISED_PLAN);
+            assert!(take_native_review(&mut events).is_none(), "{neutral}");
+            assert!(ops.try_recv().is_err());
+        }
+        complete_user_message(&mut chat, "consent", grant);
+        begin_review_turn(&mut chat, "released", REVISED_PLAN);
+        let id = take_native_review(&mut events).unwrap_or_else(|| panic!("{grant}"));
+        assert!(
+            matches!(chat.advance_plan_review(Event::Start(id)), Some(Work::Review {page:Some(page), ..}) if page == REVIEW_PAGE)
+        );
+    }
 }
 
 #[tokio::test]
@@ -2897,4 +3063,43 @@ async fn native_plan_card_fork_of_fork_waits_for_adverse_packet_ancestry_before_
         }
         assert!(!review_card_shown(&chat));
     }
+}
+
+#[tokio::test]
+async fn native_plan_metadata_change_rechecks_without_reusing_the_old_click() {
+    use crate::plan_review::{Receipt, ReviewOutcome};
+    use plan_review_gate::{Check, Choice, Event, Work};
+    let (mut chat, mut events, mut ops) = page_review_widget().await;
+    let thread = chat.thread_id().unwrap();
+    let receipt =
+        |seq| Receipt::for_test(thread, Some(REVIEW_PAGE.into()), Some(seq), REVISED_PLAN);
+    begin_review_turn(&mut chat, "turn", REVISED_PLAN);
+    let first = next_native_review(&mut events);
+    chat.advance_plan_review(Event::Start(first));
+    chat.advance_plan_review(Event::Reviewed(
+        first,
+        Ok(ReviewOutcome::Passed(receipt(7))),
+    ));
+    chat.advance_plan_review(Event::Checked(first, Check::Display, Ok(())));
+    assert!(review_card_shown(&chat));
+    chat.advance_plan_review(Event::Select(first, Choice::Fresh));
+    chat.advance_plan_review(Event::MetadataAdvanced(first, Check::Accept(Choice::Fresh)));
+    assert!(!review_card_shown(&chat));
+    let next = next_native_review(&mut events);
+    assert_ne!(first, next);
+    assert!(
+        matches!(chat.advance_plan_review(Event::Start(next)), Some(Work::Review { page:Some(page), text, .. }) if page == REVIEW_PAGE && text == REVISED_PLAN)
+    );
+    assert!(
+        chat.advance_plan_review(Event::Checked(first, Check::Accept(Choice::Fresh), Ok(())))
+            .is_none()
+    );
+    chat.advance_plan_review(Event::Reviewed(next, Ok(ReviewOutcome::Passed(receipt(8)))));
+    assert!(!review_card_shown(&chat));
+    chat.advance_plan_review(Event::Checked(next, Check::Display, Ok(())));
+    assert!(review_card_shown(&chat));
+    assert!(
+        ops.try_recv().is_err(),
+        "no new authoring turn or implicit acceptance"
+    );
 }

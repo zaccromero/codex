@@ -31,19 +31,26 @@ pub(super) struct Stamp {
 #[serde(deny_unknown_fields)]
 struct Pending {
     sequence: u64,
+    digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyPending {
+    sequence: u64,
     markdown: String,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct State {
+struct State<P = Pending> {
     version: u8,
     thread: ThreadId,
     page: String,
     generation: Uuid,
     open: Vec<Finding>,
     rejected: Vec<String>,
-    pending: Option<Pending>,
+    pending: Option<P>,
 }
 
 fn private_directory(home: &Path) -> Result<PathBuf, String> {
@@ -89,6 +96,51 @@ fn key(thread: ThreadId, page: &str) -> String {
     format!("{thread}-{}", sha256(page.as_bytes()))
 }
 
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn decode_state(bytes: &[u8]) -> Result<State, String> {
+    #[derive(Deserialize)]
+    struct Header {
+        version: u8,
+    }
+    const UNREADABLE: &str = "Socrates journal is unreadable. Review remains pending.";
+    match serde_json::from_slice::<Header>(bytes)
+        .map_err(|_| UNREADABLE)?
+        .version
+    {
+        2 => serde_json::from_slice(bytes).map_err(|_| UNREADABLE.into()),
+        1 => {
+            let legacy: State<LegacyPending> =
+                serde_json::from_slice(bytes).map_err(|_| UNREADABLE)?;
+            let pending = match legacy.pending {
+                Some(old)
+                    if old.markdown.trim().is_empty()
+                        || old.markdown.len() > super::MAX_PLAN_BYTES =>
+                {
+                    return Err(UNREADABLE.into());
+                }
+                Some(old) => Some(Pending {
+                    sequence: old.sequence,
+                    digest: sha256(old.markdown.as_bytes()),
+                }),
+                None => None,
+            };
+            Ok(State {
+                version: 1,
+                thread: legacy.thread,
+                page: legacy.page,
+                generation: legacy.generation,
+                open: legacy.open,
+                rejected: legacy.rejected,
+                pending,
+            })
+        }
+        _ => Err(UNREADABLE.into()),
+    }
+}
+
 fn read_state(path: &Path, thread: ThreadId, page: &str) -> Result<Option<State>, String> {
     let file = match options().read(true).open(path) {
         Ok(f) => f,
@@ -102,11 +154,9 @@ fn read_state(path: &Path, thread: ThreadId, page: &str) -> Result<Option<State>
     if bytes.len() > MAX_STATE_BYTES {
         return Err("Socrates journal exceeds its size limit.".into());
     }
-    let state: State = serde_json::from_slice(&bytes)
-        .map_err(|_| "Socrates journal is unreadable. Review remains pending.")?;
+    let mut state = decode_state(&bytes)?;
     let mut ids = HashSet::new();
-    if state.version != 1
-        || state.thread != thread
+    if state.thread != thread
         || state.page != page
         || state.open.len() > MAX_FINDINGS
         || state.rejected.len() > MAX_DIGESTS
@@ -116,15 +166,17 @@ fn read_state(path: &Path, thread: ThreadId, page: &str) -> Result<Option<State>
                 || !matches!(f.severity.as_str(), "P0" | "P1")
                 || !ids.insert(&f.id)
         })
+        || state.rejected.iter().any(|digest| !valid_digest(digest))
         || state
-            .rejected
-            .iter()
-            .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
-        || state.pending.as_ref().is_some_and(|p| {
-            p.markdown.trim().is_empty() || p.markdown.len() > super::MAX_PLAN_BYTES
-        })
+            .pending
+            .as_ref()
+            .is_some_and(|p| !valid_digest(&p.digest))
     {
         return Err("Socrates journal does not match this thread and Page.".into());
+    }
+    // v1 left completed cycles’ rejected digests behind even after a checked pass.
+    if state.version == 1 && state.open.is_empty() && state.pending.is_none() {
+        state.rejected.clear();
     }
     Ok(Some(state))
 }
@@ -211,7 +263,7 @@ impl Journal {
         }
         let path = dir.join(format!("{name}.json"));
         let state = read_state(&path, thread, page)?.unwrap_or_else(|| State {
-            version: 1,
+            version: 2,
             thread,
             page: page.into(),
             generation: Uuid::new_v4(),
@@ -219,12 +271,18 @@ impl Journal {
             rejected: vec![],
             pending: None,
         });
-        Ok(Some(Self {
+        let mut journal = Self {
             _lock: lock,
             dir,
             path,
             state,
-        }))
+        };
+        if exclusive && journal.state.version == 1 {
+            // Drop any historical draft bytes before a Page read or a reviewer call can fail.
+            journal.state.version = 2;
+            journal.save()?;
+        }
+        Ok(Some(journal))
     }
 
     fn save(&self) -> Result<(), String> {
@@ -257,13 +315,6 @@ impl Journal {
         self.state.open.clone()
     }
 
-    pub(super) fn interrupted(&self) -> Option<(u64, String)> {
-        self.state
-            .pending
-            .as_ref()
-            .map(|p| (p.sequence, p.markdown.clone()))
-    }
-
     pub(super) fn known_rejection(&self, digest: &str) -> bool {
         self.state.rejected.iter().any(|v| v == digest)
     }
@@ -272,14 +323,14 @@ impl Journal {
         &mut self,
         home: &Path,
         sequence: u64,
-        markdown: &str,
+        digest: &str,
         prior: &[Finding],
     ) -> Result<Stamp, String> {
         merge_open(&mut self.state.open, prior);
         self.state.generation = Uuid::new_v4();
         self.state.pending = Some(Pending {
             sequence,
-            markdown: markdown.into(),
+            digest: digest.into(),
         });
         self.save()?;
         Ok(Stamp {
@@ -291,18 +342,21 @@ impl Journal {
     // Persist new adverse findings before the potentially failing readback.
     // Previous blockers stay open until a matching reread verifies closure.
     pub(super) fn record(&mut self, digest: &str, blockers: &[Finding]) -> Result<(), String> {
-        if !blockers.is_empty() {
-            merge_open(&mut self.state.open, blockers);
-            if !self.known_rejection(digest) {
-                self.state.rejected.push(digest.into());
-            }
+        if blockers.is_empty() {
+            return Ok(());
         }
-        self.state.pending = None;
+        merge_open(&mut self.state.open, blockers);
+        if !self.known_rejection(digest) {
+            self.state.rejected.push(digest.into());
+        }
         self.save()
     }
 
     pub(super) fn finalize(&mut self, remaining: &[Finding]) -> Result<(), String> {
         self.state.open = remaining.to_vec();
+        if remaining.is_empty() {
+            self.state.rejected.clear();
+        }
         self.state.pending = None;
         self.save()
     }
@@ -344,7 +398,7 @@ mod tests {
         let b = finding("B");
         {
             let mut j = Journal::lock(home.path(), thread, p).unwrap();
-            j.begin(home.path(), 1, "old", &[]).unwrap();
+            j.begin(home.path(), 1, &old, &[]).unwrap();
             j.record(&old, std::slice::from_ref(&a)).unwrap();
             // An update invalidated sequence 1 before its final readback.
         }
@@ -354,17 +408,19 @@ mod tests {
         );
         {
             let mut j = Journal::lock(home.path(), thread, p).unwrap();
-            j.begin(home.path(), 2, "next", &[]).unwrap();
-            // Cancellation after native launch cannot erase A or lose the exact draft.
+            j.begin(home.path(), 2, &new, &[]).unwrap();
+            // Cancellation after native launch must keep the open finding and the pending binding.
         }
         let mut j = Journal::lock(home.path(), thread, p).unwrap();
-        assert_eq!(j.interrupted(), Some((2, "next".into())));
+        let pending = j.state.pending.as_ref().unwrap();
+        assert_eq!(pending.sequence, 2);
+        assert_eq!(pending.digest, new);
         assert_eq!(j.prior().as_slice(), std::slice::from_ref(&a));
         j.record(&new, std::slice::from_ref(&b)).unwrap();
         assert_eq!(j.prior(), [a, b.clone()]);
         j.finalize(std::slice::from_ref(&b)).unwrap();
         assert_eq!(j.prior(), [b]);
-        assert!(j.interrupted().is_none());
+        assert!(j.state.pending.is_none());
         assert!(j.known_rejection(&old) && j.known_rejection(&new));
         assert_eq!(
             load_rejections(home.path(), ThreadId::new(), p).unwrap(),
@@ -381,10 +437,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let thread = ThreadId::new();
         let mut j = Journal::lock(home.path(), thread, "p").unwrap();
-        let stamp = j.begin(home.path(), 1, "one", &[]).unwrap();
+        let stamp = j.begin(home.path(), 1, &sha256(b"one"), &[]).unwrap();
         let receipt = Receipt::for_test(thread, Some("p".into()), Some(1), "one");
         assert!(Journal::for_receipt(&receipt, &stamp).is_err());
         j.record(&receipt.digest, &[]).unwrap();
+        drop(j);
+        // An interrupted pass cannot release a receipt without the final Page readback.
+        assert!(Journal::for_receipt(&receipt, &stamp).is_err());
+        let mut j = Journal::lock(home.path(), thread, "p").unwrap();
         j.finalize(&[]).unwrap();
         drop(j);
         let view = Journal::for_receipt(&receipt, &stamp).unwrap();
@@ -392,10 +452,71 @@ mod tests {
         assert!(Journal::lock(home.path(), thread, "p").is_err());
         drop(view);
         let mut next = Journal::lock(home.path(), thread, "p").unwrap();
-        next.begin(home.path(), 2, "two", &[]).unwrap();
+        next.begin(home.path(), 2, &sha256(b"two"), &[]).unwrap();
         assert!(Journal::for_receipt(&receipt, &stamp).is_err());
         drop(next);
         assert!(Journal::for_receipt(&receipt, &stamp).is_err());
+    }
+
+    #[test]
+    fn legacy_interrupted_review_is_scrubbed_while_preserving_its_binding_and_findings() {
+        let home = tempfile::tempdir().unwrap();
+        let thread = ThreadId::new();
+        let old = "withdrawn-fixture-markdown";
+        let finding = finding("coverage");
+        let journal = Journal::lock(home.path(), thread, "p").unwrap();
+        let path = journal.path.clone();
+        let generation = journal.state.generation;
+        drop(journal);
+        let legacy = serde_json::json!({
+            "version": 1, "thread": thread, "page": "p", "generation": generation,
+            "open": [finding], "rejected": [sha256(b"rejected")],
+            "pending": { "sequence": 7, "markdown": old }
+        });
+        fs::write(&path, legacy.to_string()).unwrap();
+        let journal = Journal::lock(home.path(), thread, "p").unwrap();
+        let persisted = fs::read_to_string(&path).unwrap();
+        let state: State = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(state.version, 2);
+        assert_eq!(state.generation, generation);
+        let pending = state.pending.unwrap();
+        assert_eq!(pending.sequence, 7);
+        assert_eq!(pending.digest, sha256(old.as_bytes()));
+        assert!(!persisted.contains(old));
+        assert!(!persisted.contains("markdown"));
+        assert_eq!(journal.prior(), [finding]);
+        assert!(journal.known_rejection(&sha256(b"rejected")));
+    }
+
+    #[test]
+    fn completed_legacy_cycles_do_not_exhaust_later_review_attempts() {
+        let home = tempfile::tempdir().unwrap();
+        let thread = ThreadId::new();
+        let journal = Journal::lock(home.path(), thread, "p").unwrap();
+        let path = journal.path.clone();
+        let generation = journal.state.generation;
+        drop(journal);
+        let rejected: Vec<_> = (0..6).map(|index| sha256(&[index])).collect();
+        fs::write(
+            &path,
+            serde_json::json!({
+                "version":1, "thread":thread, "page":"p", "generation":generation,
+                "open":[], "pending":null, "rejected":rejected,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_rejections(home.path(), thread, "p").unwrap(),
+            (vec![], vec![])
+        );
+        assert!(
+            Journal::lock(home.path(), thread, "p")
+                .unwrap()
+                .state
+                .rejected
+                .is_empty()
+        );
     }
 
     #[tokio::test]
